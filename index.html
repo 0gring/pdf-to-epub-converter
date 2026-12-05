@@ -11,6 +11,7 @@
   <script src="structure.js" defer></script>
   <script src="epub-build.js" defer></script>
   <script src="epub-enhance.js" defer></script>
+  <script src="context-correct.js" defer></script>
   <script src="reader.js" defer></script>
   <script src="app.js" defer></script>
 </head>
@@ -118,6 +119,7 @@
           <label><input type="checkbox" value="jpn"> 日本語</label>
           <label><input type="checkbox" value="kor"> 한국어</label>
         </fieldset>
+        <label class="check"><input type="checkbox" id="contextCorrect" checked> Fix words from their context (Hebrew language model, 85 MB download once)</label>
         <label class="check"><input type="checkbox" id="ocrCorrect" checked> Fix look-alike letters (ו/נ, ב/כ, ח/ת…) using the book's own words</label>
         <p class="hint">Tick only the languages the book uses: extra languages make recognition slower and less accurate. Each language model (1–15 MB) downloads once and is then cached; your PDF never leaves your device.</p>
       </section>

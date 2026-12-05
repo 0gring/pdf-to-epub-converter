@@ -5,6 +5,7 @@
 
   const DEFAULTS = {
     ocrCorrect: true,
+    contextCorrect: true,
     removeHeadersFooters: true,
     detectHeadings: true,
     joinHyphens: true,
@@ -23,7 +24,7 @@
   function buildBook(doc, options) {
     const o = Object.assign({}, DEFAULTS, options);
     const pages = doc.pages;
-    if (pages.some((p) => p.ocr || p.hiddenTextLayer)) correctOcr(pages, o.ocrCorrect);
+    if (pages.some((p) => p.ocr || p.hiddenTextLayer)) correctOcr(pages, o.ocrCorrect, o.contextCorrect);
     normalizeOcrSizes(pages);
     // how often each word occurs in the book (for joining words split at a line end)
     const wordFreq = new Map();
@@ -471,17 +472,19 @@
     return out;
   }
 
-  function correctOcr(pages, enabled) {
+  function correctOcr(pages, enabled, useContext) {
     const lines = pages.flatMap((p) => p.lines);
     const fixable = (l) => l.ocr || l.ocrish;
     for (const l of lines) {
       if (!fixable(l)) continue;
       if (l.ocrOriginal === undefined) l.ocrOriginal = l.text;
-      if (l.text !== l.ocrOriginal) { // start from what OCR read, so switching the option off restores it
-        l.text = l.ocrOriginal;
-        l.runs = l.runsOriginal || [Object.assign({}, l.runs[0], { text: l.text })];
-      }
       if (!l.runsOriginal) l.runsOriginal = l.runs;
+      // start from what OCR read (or what the context model made of it), so switching options off restores it
+      const start = useContext && l.lmText ? l.lmText : l.ocrOriginal;
+      if (l.text !== start || l.runs !== l.runsOriginal) {
+        l.text = start;
+        l.runs = start === l.ocrOriginal ? l.runsOriginal : [Object.assign({}, l.runsOriginal[0], { text: start })];
+      }
     }
     if (!enabled) return;
     const keyOf = (w) => { const k = w.replace(NIQQUD, ''); return /[a-z]/i.test(k) && !/[א-ת]/.test(k) ? k.toLowerCase() : k; };

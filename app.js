@@ -8,7 +8,7 @@
   const R = window.EpubReader;
   const MM = R.MM;
   const STORE_KEY = 'pdf-to-epub-settings';
-  const VERSION = '2026-11-28'; // shown in the panel, so it is clear which version ran
+  const VERSION = '2026-12-05'; // shown in the panel, so it is clear which version ran
 
   let extracted = null; // raw lines/pictures from the PDF (kept so conversion options re-run instantly)
   let structured = null; // book structure for the EPUB
@@ -55,6 +55,7 @@
     $('bake').checked = settings.bake;
     $('includeCover').checked = settings.includeCover;
     for (const k of CONVERSION_KEYS) $(k).checked = settings[k];
+    $('contextCorrect').checked = settings.contextCorrect !== false;
     $('ocrMode').value = settings.ocrMode;
     const langs = settings.ocrLangs.split('+');
     for (const cb of $('ocrLangs').querySelectorAll('input')) cb.checked = langs.includes(cb.value);
@@ -224,6 +225,12 @@
     status('');
   }
 
+  function contextText() {
+    if (!contextInfo || !settings.contextCorrect) return '';
+    if (contextInfo.error) return ` · The Hebrew language model could not run: ${contextInfo.error}`;
+    return ` · ${contextInfo.changed} of ${contextInfo.checked} doubtful words corrected from their context`;
+  }
+
   // Mixing English into OCR of a Hebrew/Arabic book makes look-alike letters worse (and can reorder lines).
   function langTip(rtlBook) {
     const langs = settings.ocrLangs.split('+');
@@ -246,7 +253,7 @@
       const conf = epubOcrPages.length ? Math.round(epubOcrPages.reduce((a, p) => a + p.ocrConfidence, 0) / epubOcrPages.length) : null;
       $('ocrInfo').hidden = !epubOcrPages.length;
       $('ocrInfo').textContent = epubOcrPages.length
-        ? `${n(epubOcrPages.length, 'page')} read with OCR · average confidence ${conf}%` + (conf < 70 ? '. Low confidence: check that the right languages are ticked.' : '') +
+        ? `${n(epubOcrPages.length, 'page')} read with OCR · average confidence ${conf}%` + (conf < 70 ? '. Low confidence: check that the right languages are ticked.' : '') + contextText() +
           langTip(epubOcrPages.flatMap((p) => p.lines).filter((l) => l.rtl).length > epubOcrPages.flatMap((p) => p.lines).length / 2)
         : '';
       return;
@@ -273,7 +280,7 @@
     $('ocrInfo').hidden = !s.ocrPages;
     $('ocrInfo').textContent = s.ocrPages
       ? `${n(s.ocrPages, 'page')} read with OCR · average confidence ${s.ocrConfidence}%` +
-        (s.ocrConfidence < 70 ? '. Low confidence: check that the right languages are ticked.' : '') + langTip(structured.rtl)
+        (s.ocrConfidence < 70 ? '. Low confidence: check that the right languages are ticked.' : '') + contextText() + langTip(structured.rtl)
       : '';
   }
 
@@ -349,6 +356,7 @@
     $('status').textContent = msg;
   }
 
+  let contextInfo = null; // { changed, checked } from the context model, or { error }
   let pdfData = null;
   let pdfPassword;
   let source = 'pdf'; // 'pdf' = convert a PDF; 'epub' = enhance an existing EPUB
@@ -370,6 +378,7 @@
       if (run !== extractRun) return false;
       epubOcrPages = ocrPages;
       extracted = { epub: true };
+      await runContext(ocrPages, run);
       return true;
     }
     for (;;) {
@@ -382,6 +391,7 @@
         });
         if (run !== extractRun) return false;
         extracted = result;
+        await runContext(result.pages, run);
         return true;
       } catch (err) {
         if (err && err.name === 'PasswordException') {
@@ -392,12 +402,28 @@
     }
   }
 
+  // Hebrew language model: checks OCR words that OCR was unsure about against their sentence (once per reading).
+  async function runContext(pages, run) {
+    if (!settings.contextCorrect || !pages || !pages.some((p) => p.ocr)) return;
+    if (!settings.ocrLangs.split('+').includes('heb')) return;
+    if (pages.every((p) => !p.ocr || p.lines.every((l) => l.lmText !== undefined || !l.walts))) return; // done already
+    try {
+      contextInfo = await ContextCorrect.correctPages(pages, (f, msg) => {
+        if (run === undefined || run === extractRun) status(`${msg} (${Math.round(f * 100)}%)`);
+      });
+    } catch (err) {
+      console.error(err);
+      contextInfo = { error: String(err.message || err) };
+    }
+  }
+
   async function open(file) {
     if (!file) return;
     $('download').disabled = true; // nothing to save until the new file is ready
     try {
       status(`Opening ${file.name}…`);
       pdfData = new Uint8Array(await file.arrayBuffer());
+      contextInfo = null;
       pdfPassword = undefined;
       // an EPUB is a ZIP file ("PK"); a PDF starts with "%PDF"
       source = /\.epub$/i.test(file.name) || (pdfData[0] === 0x50 && pdfData[1] === 0x4b) ? 'epub' : 'pdf';
@@ -507,6 +533,20 @@
       if (extracted) rebuild();
     });
   }
+  $('contextCorrect').addEventListener('change', async (e) => {
+    settings.contextCorrect = e.target.checked;
+    saveSettings();
+    if (!extracted) return;
+    try {
+      $('download').disabled = true;
+      if (settings.contextCorrect) await runContext(source === 'epub' ? epubOcrPages : extracted.pages);
+      await rebuild();
+    } catch (err) {
+      console.error(err);
+      status(String(err.message || err));
+      $('download').disabled = !structured;
+    }
+  });
   $('ocrMode').addEventListener('change', (e) => {
     const prev = settings.ocrMode;
     settings.ocrMode = e.target.value;

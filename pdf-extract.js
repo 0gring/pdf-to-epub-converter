@@ -310,8 +310,44 @@
       })();
       // a failed start must not stay cached
       o.ocrWorker.catch(() => { o.ocrWorker = null; });
+      // ask the LSTM for its alternatives per character (used to correct look-alike letters from context)
+      o.ocrWorker = o.ocrWorker.then(async (w) => { try { await w.setParameters({ lstm_choice_mode: '2' }); } catch (_) { /* older core */ } return w; });
     }
     return o.ocrWorker;
+  }
+
+  // hOCR with lstm_choice_mode=2 lists, for each character of a word, the LSTM's alternatives with confidences.
+  // Returns Map "x0,y0,x1,y1" -> [[[char, conf], ...] per character position].
+  function parseChoices(hocr) {
+    const map = new Map();
+    if (!hocr || typeof DOMParser === 'undefined') return map;
+    const doc = new DOMParser().parseFromString(hocr, 'text/html');
+    for (const w of doc.querySelectorAll('.ocrx_word')) {
+      const m = /bbox (\d+) (\d+) (\d+) (\d+)/.exec(w.getAttribute('title') || '');
+      if (!m) continue;
+      const positions = [];
+      for (const g of w.querySelectorAll('[id^="lstm_choices_"]')) {
+        const opts = [];
+        for (const c of g.querySelectorAll('[id^="choice_"]')) {
+          const conf = parseFloat((/x_confs ([\d.]+)/.exec(c.getAttribute('title') || '') || [])[1]);
+          if (c.textContent && Number.isFinite(conf)) opts.push([c.textContent, Math.round(conf)]);
+        }
+        if (opts.length) positions.push(opts);
+      }
+      if (positions.length) map.set(`${m[1]},${m[2]},${m[3]},${m[4]}`, positions);
+    }
+    return map;
+  }
+
+  // Line the alternatives up with the word as recognised (they may come in visual order for right-to-left text).
+  function alignChoices(text, positions) {
+    if (!positions || !text) return null;
+    positions = positions.filter((p) => p[0][0].trim()); // the space before/after the word has a group too
+    const top = positions.map((p) => p[0][0]).join('');
+    if (top === text) return positions;
+    const rev = [...positions].reverse();
+    if (rev.map((p) => p[0][0]).join('') === text) return rev;
+    return null;
   }
 
   const OCR_PICTURE_BLOCKS = new Set([9, 10, 11]); // Tesseract PT_FLOWING_IMAGE, PT_HEADING_IMAGE, PT_PULLOUT_IMAGE
@@ -332,7 +368,8 @@
   async function ocrCanvas(canvas, scale, o) {
     {
       const worker = await getOcrWorker(o);
-      const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false });
+      const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false, hocr: true });
+      const altsByBox = parseChoices(data.hocr);
       const raw = [];
       const images = [];
       for (const block of data.blocks || []) {
@@ -349,7 +386,10 @@
         for (const para of block.paragraphs || []) {
           for (const line of para.lines || []) {
             const words = (line.words || []).filter((w) => w.text && w.text.trim())
-              .map((w) => ({ text: w.text.replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '').trim(), x0: w.bbox.x0, x1: w.bbox.x1, y0: w.bbox.y0, y1: w.bbox.y1, conf: w.confidence }));
+              .map((w) => {
+                const text = w.text.replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '').trim();
+                return { text, x0: w.bbox.x0, x1: w.bbox.x1, y0: w.bbox.y0, y1: w.bbox.y1, conf: w.confidence, alts: alignChoices(text, altsByBox.get(`${w.bbox.x0},${w.bbox.y0},${w.bbox.x1},${w.bbox.y1}`)) };
+              });
             if (!words.length) continue;
             const bb = line.bbox;
             raw.push({
@@ -389,6 +429,7 @@
           ocr: true,
           conf,
           wconf: seg.words.map((w) => w.conf), // per word, in the order of `text` (used by the book dictionary)
+          walts: seg.words.map((w) => w.alts || null), // per word: per character [[char, confidence], ...] (context correction)
         });
       }
 

@@ -47,6 +47,14 @@ Scanned pages have no text layer, only a picture of the page. The converter read
   dropped.
 - The app shows how many pages were read with OCR and the average confidence. Low confidence usually means the
   wrong languages are ticked or the scan is low resolution.
+- **Context correction (Hebrew):** for each word OCR was unsure about, the candidates are the letters OCR itself
+  considered (Tesseract's per-letter alternatives) and, for unsure words, look-alike letters. Only real words are
+  candidates. A Hebrew language model ([DictaBERT-tiny](https://huggingface.co/dicta-il/dictabert-tiny) by DICTA,
+  CC BY 4.0) scores how well each candidate fits the sentence, and a word changes only when a candidate is clearly
+  better on the model and the OCR evidence together.
+  - On five real scanned pages, words right rose from 91.9% to 95.3%, with no correct word damaged.
+  - It runs locally (ONNX Runtime Web). The model (85 MB) downloads once and is cached by the browser.
+  - It adds a few minutes for a 350-page book on a computer. Switch it off with *Fix words from their context*.
 - **Book dictionary:** OCR mixes up look-alike letters at random places (Hebrew ו/נ, ב/כ, ח/ת, ד/ר, נ/ג; Latin
   rn/m, cl/d…). The correct spelling of a word appears many more times in the same book, so a rare word that becomes
   one of the book's frequent words by fixing one look-alike letter is corrected. Words read with high confidence,
@@ -116,6 +124,9 @@ Run `node cli.mjs --help` for every option.
 |---|---|
 | `pdf-extract.js` | reads the PDF with pdf.js (lines with positions, sizes and styles; pictures; bookmarks), and runs OCR on scanned pages |
 | `structure.js` | rebuilds paragraphs, headings and chapters, and removes headers and footers (no DOM, so it re-runs instantly) |
+| `context-correct.js` | Hebrew context correction: WordPiece tokenizer, candidates from OCR alternatives, scoring with the language model |
+| `models/dictabert-tiny/` | DictaBERT-tiny converted to ONNX and quantised (CC BY 4.0, see its README) |
+| `vendor/ort/` | [ONNX Runtime Web](https://onnxruntime.ai/) 1.31.1 (MIT) |
 | `epub-enhance.js` | enhances an existing EPUB: OCR of page pictures, appearance stylesheet, title and author |
 | `epub-build.js` | writes the EPUB 3 file (with an EPUB 2 NCX table of contents for older readers) |
 | `reader.js` | the paginated EPUB preview (colour themes, reflowing zoom) |

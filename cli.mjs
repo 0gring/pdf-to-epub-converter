@@ -8,6 +8,7 @@ import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import http from 'node:http';
 
 const HELP = `Usage: node cli.mjs <book.pdf | book.epub> [options]
 
@@ -32,6 +33,7 @@ Appearance saved into the EPUB:
 Text recognition (OCR) for scanned PDFs:
   --ocr <mode>              auto (scanned pages only) | all (every page) | off             [auto]
   --lang <codes>            OCR languages joined by +, e.g. eng, heb, heb+eng, fra, ara    [eng]
+  --no-context              skip the Hebrew language model that fixes OCR words from their context
   --no-ocr-correct          keep OCR output as read (no look-alike letter fixes from the book's own words)
   --lang-dir <dir>          offline: folder with <lang>.traineddata.gz files (default: download)
 
@@ -75,6 +77,7 @@ function parseArgs(argv) {
       case '--lang-dir': ocr.langDir = path.resolve(next()); break;
       case '--keep-headers': conv.removeHeadersFooters = false; break;
       case '--no-ocr-correct': conv.ocrCorrect = false; break;
+      case '--no-context': conv.contextCorrect = false; break;
       case '--no-join-hyphens': conv.joinHyphens = false; break;
       case '--no-headings': conv.detectHeadings = false; break;
       case '--no-outline': conv.useOutline = false; break;
@@ -104,30 +107,36 @@ const args = parseArgs(process.argv.slice(2));
 const { chromium } = await loadPlaywright();
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pdf = await readFile(args.input);
-const MIME = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html', '.css': 'text/css' };
+const MIME = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.wasm': 'application/wasm' };
+
+// pdf.js is an ES module, which browsers will not load from file:// URLs, so the engine is served by a small local
+// web server (only on 127.0.0.1, only this folder, plus --lang-dir for offline OCR language files)
+const server = http.createServer(async (req, res) => {
+  try {
+    const urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+    let file = path.join(here, urlPath);
+    if (urlPath.startsWith('/langdata/') && args.ocr.langDir) file = path.join(args.ocr.langDir, path.basename(urlPath));
+    else if (!file.startsWith(here + path.sep)) { res.writeHead(403); res.end(); return; }
+    if (!existsSync(file)) { res.writeHead(404); res.end(); return; }
+    const body = await readFile(file);
+    res.writeHead(200, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'content-length': body.length });
+    res.end(body);
+  } catch (_) { res.writeHead(500); res.end(); }
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const origin = `http://127.0.0.1:${server.address().port}`;
 
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.error('page error:', e.message));
-  // pdf.js is an ES module, which browsers will not load from file:// URLs, so the engine is served from memory
-  await page.route('http://pdf-to-epub.local/**', async (route) => {
-    const urlPath = decodeURIComponent(new URL(route.request().url()).pathname);
-    if (urlPath.startsWith('/langdata/') && args.ocr.langDir) { // --lang-dir: offline OCR language files
-      const lang = path.join(args.ocr.langDir, path.basename(urlPath));
-      return existsSync(lang) ? route.fulfill({ body: await readFile(lang) }) : route.fulfill({ status: 404 });
-    }
-    const file = path.join(here, urlPath);
-    if (!file.startsWith(here) || !existsSync(file)) return route.fulfill({ status: 404 });
-    return route.fulfill({ body: await readFile(file), contentType: MIME[path.extname(file)] || 'application/octet-stream' });
-  });
   let lastLine = '';
   await page.exposeFunction('cliProgress', (msg) => {
     if (msg !== lastLine && process.stderr.isTTY) process.stderr.write(`\r\x1b[K${msg}`);
     lastLine = msg;
   });
-  if (args.ocr.langDir) args.ocr.langPath = 'http://pdf-to-epub.local/langdata';
-  await page.goto('http://pdf-to-epub.local/engine.html');
+  if (args.ocr.langDir) args.ocr.langPath = `${origin}/langdata`;
+  await page.goto(`${origin}/engine.html`);
   const result = await page.evaluate(async ({ b64, a }) => {
     const data = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
     const toB64 = (bytes) => {
@@ -140,24 +149,32 @@ try {
       const pages = a.ocr.mode === 'off' ? [] : await window.EpubEnhance.ocrEpub(an, {
         ocr: a.ocr, onProgress: (f, msg) => window.cliProgress(`${msg} (${Math.round(f * 100)}%)`),
       });
+      let ctx = null;
+      if (a.conv.contextCorrect !== false && a.ocr.langs.split('+').includes('heb') && pages.length) {
+        ctx = await window.ContextCorrect.correctPages(pages, (f, msg) => window.cliProgress(`${msg} (${Math.round(f * 100)}%)`));
+      }
       const title = a.meta.title || an.title;
       const r = await window.EpubEnhance.buildEnhanced(an, pages, a.conv, a.look, { title, author: a.meta.author || an.author });
       const conf = pages.length ? Math.round(pages.reduce((x, p) => x + p.ocrConfidence, 0) / pages.length) : null;
-      return { epub: toB64(r.epub), enhance: r.stats, title, sections: an.docs.length, scans: an.candidates.auto.length, ocrPages: pages.length, conf };
+      return { epub: toB64(r.epub), enhance: r.stats, title, sections: an.docs.length, scans: an.candidates.auto.length, ocrPages: pages.length, conf, ctx };
     }
     const doc = await window.PdfExtract.extractPdf(data, {
       password: a.meta.password,
       ocr: a.ocr,
       onProgress: (f, msg) => window.cliProgress(`${msg} (${Math.round(f * 100)}%)`),
     });
+    const useContext = a.conv.contextCorrect !== false && a.ocr.mode !== 'off' && a.ocr.langs.split('+').includes('heb');
+    let ctx = null;
+    if (useContext && doc.pages.some((p) => p.ocr)) ctx = await window.ContextCorrect.correctPages(doc.pages, (f, msg) => window.cliProgress(`${msg} (${Math.round(f * 100)}%)`));
     const book = window.PdfStructure.buildBook(doc, a.conv);
+    book.contextInfo = ctx;
     if (a.meta.title) book.title = a.meta.title;
     else if (!doc.title && book.title === 'Untitled') book.title = a.fileTitle;
     if (a.meta.author) book.author = a.meta.author;
     const bytes = await window.EpubBuild.buildEpub(book, a.look, { includeCover: a.includeCover });
     let s = '';
     for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    return { epub: btoa(s), stats: book.stats, chapters: book.chapters.length, title: book.title };
+    return { epub: btoa(s), stats: book.stats, chapters: book.chapters.length, title: book.title, ctx: book.contextInfo };
   }, { b64: pdf.toString('base64'), a: { ...args, fileTitle: path.basename(args.input).replace(/\.pdf$/i, '') } });
   if (process.stderr.isTTY) process.stderr.write('\r\x1b[K');
   const out = Buffer.from(result.epub, 'base64');
@@ -167,12 +184,14 @@ try {
     console.log(`Saved ${args.out} (${(out.length / 1024).toFixed(0)} KB): "${result.title}", ${result.sections} sections, ` +
       `${result.scans} page picture(s) of text` + (e.replaced ? ` -> ${e.replaced} turned into ${e.paragraphs} paragraphs, ${e.headings} headings, ${e.pictures} illustrations` : ''));
     if (result.ocrPages) console.log(`OCR: ${result.ocrPages} page(s) recognised, average confidence ${result.conf}%.`);
+    if (result.ctx) console.log(`Context model: ${result.ctx.changed} of ${result.ctx.checked} doubtful words corrected.`);
     else if (result.scans && args.ocr.mode === 'off') console.log('Note: OCR is off, so pages that are pictures of text stay pictures (use --ocr auto).');
   } else {
     const s = result.stats;
     console.log(`Saved ${args.out} (${(out.length / 1024).toFixed(0)} KB): "${result.title}", ${s.pages} pages -> ` +
       `${result.chapters} chapters, ${s.headings} headings, ${s.paragraphs} paragraphs, ${s.images} pictures`);
     if (s.ocrPages) console.log(`OCR: ${s.ocrPages} page(s) recognised, average confidence ${s.ocrConfidence}%.`);
+    if (result.ctx) console.log(`Context model: ${result.ctx.changed} of ${result.ctx.checked} doubtful words corrected.`);
     if (s.hiddenTextPages && args.ocr.mode !== 'all') console.log(`Note: ${s.hiddenTextPages} page(s) are scans with a text layer from another OCR program; that text was used. If it has many errors, use --ocr all.`);
     if (s.scannedPages) console.log(`Note: ${s.scannedPages} page(s) have no text layer (scanned) and were kept as pictures (use --ocr auto).`);
   }
@@ -181,4 +200,5 @@ try {
   process.exitCode = 1;
 } finally {
   await browser.close();
+  server.close();
 }
