@@ -192,6 +192,12 @@
             CHAPTER_WORD.test(text) && !/[.,;]["”״']?$/.test(text)) {
           level = Math.max(1, outlineDepth + 1);
         }
+        // the title line right after a chapter heading ("פרק 3", a picture, then "ההזמנה")
+        if (!level && first.ocr && pr.lines.length === 1 && text.length < 50 && pr.standalone && pr.lines.every(isCentered) &&
+            !/[.,;:!?]["”״']?$/.test(text)) {
+          const prev = [...blocks].reverse().find((b) => b.type !== 'img');
+          if (prev && prev.type === 'h' && prev.page >= pr.page - 1 && CHAPTER_WORD.test(prev.text)) level = prev.level;
+        }
         // a short OCR'd line with space above and below, a little bigger than the text, not ending like a sentence
         if (!level && first.ocr && pr.lines.length === 1 && text.length < 70 && pr.apart && first.size >= bodySize * 1.08 &&
             !/[.,;:!?]["”״']?$/.test(text)) {
@@ -247,7 +253,7 @@
           // OCR measures sizes loosely (±15%), so only a clear change counts there
           const sizeChange = Math.abs(l.size - a.size) > Math.max(0.6, a.size * (l.ocr && a.ocr ? 0.25 : 0.12));
           const styleChange = (a.runs.every((r) => r.b) !== l.runs.every((r) => r.b)) && (l.text.length < 120 || a.text.length < 120);
-          const gap = samePage ? (l.base - a.base) / a.size : lineGap;
+          const gap = samePage ? (l.base - a.base) / (l.ocr && a.ocr ? Math.max(a.size, l.size) : a.size) : lineGap;
           const bigGap = samePage && (gap > lineGap * 1.45 || gap < -0.5);
           const wentUp = samePage && l.base < a.base - a.size * 0.5; // new column
           const gl = geo(l);
@@ -260,7 +266,11 @@
           const wordWidth = (firstWord.length * 0.55 + 0.4) * l.size;
           const prevShort = room > bodySize * 2.5 && (room > wordWidth || room > (ga.colEnd - ga.colStart) * 0.4);
           const centered = isCentered(l);
-          brk = sizeChange || styleChange || (bigGap && !wentUp) || BULLET.test(l.text) ||
+          // OCR can misjudge one line's size; a full line followed at the usual spacing is still the same paragraph
+          const realSizeChange = sizeChange && (!(l.ocr && a.ocr) || prevShort || gap > lineGap * 1.2 || (l.text.length < 40 && !SENTENCE_END.test(l.text)) || a.text.length < 40);
+          brk = realSizeChange || styleChange || (bigGap && !wentUp) ||
+            // a list item; a line that only starts with a dash after a full line goes on with the sentence
+            (BULLET.test(l.text) && !(/^[–—-]\s/.test(l.text) && !prevShort && !SENTENCE_END.test(a.text))) ||
             // a first-line indent starts a paragraph
             (indent && !centered && (SENTENCE_END.test(a.text) || prevShort)) ||
             // the previous line stopped well before the right edge: end of a paragraph (or a short verse line)
@@ -395,7 +405,7 @@
       let reason = null;
       if (PAGE_NUMBER.test(c.l.text)) reason = 'page number';
       else if (numbered !== null && c.short && c.nums.some((n) => n - (c.pi + 1) === numbered)) reason = 'carries the page number';
-      else if (numbered !== null && c.short && c.small && c.apart && c.nums.length > 0) reason = 'short line with a (misread) page number';
+      else if (numbered !== null && c.short && c.small && c.apart && c.nums.length > 0 && !CHAPTER_WORD.test(c.l.text.trim())) reason = 'short line with a (misread) page number';
       else if (pages.length >= 3 && reps >= many) reason = `repeats on ${reps} pages`;
       else if (reps >= 3 && c.short && c.apart) reason = `repeats on ${reps} pages, apart from the text`;
       if (reason) { drop.add(c.l); why.set(c.l, reason); }
@@ -576,9 +586,11 @@
       if (/^[|¦]+./.test(tokens[i]) || /.[|¦]+$/.test(tokens[i])) { tokens[i] = tokens[i].replace(/^[|¦]+|[|¦]+$/g, ''); changed = true; }
       if (tokens[i] === '=' && i > 0 && i < tokens.length - 1) { tokens[i] = '\u2013'; changed = true; continue; }
       const t = tokens[i];
-      let m = t.match(/^([^\u05D0-\u05EA]*)([\u05D0-\u05EA]{2,})["״”']([\u05D0-\u05EA]{2,})([^\u05D0-\u05EA]*)$/);
-      if (m && f(m[2]) >= 2 && f(m[3]) >= 2 && f(m[2] + m[3]) === 0) {
-        tokens[i] = `${m[1]}${m[2]}\u05BE${m[3]}${m[4]}`;
+      // gershayim stands only before the last letter of an abbreviation (ד"ש, צה"ל): a quote mark (or a "*")
+      // with two or more letters on each side is a maqaf the OCR misread ("בית"הספר", "כל*כך")
+      let m = t.match(/^([^\u05D0-\u05EA]*)([\u05D0-\u05EA]{2,})(?:[-\u05BE]?["״”'*]|\*)([\u05D0-\u05EA]{2,})([^\u05D0-\u05EA]*)$/);
+      if (m && !/^["״”']/.test(m[4]) && !(/["״”']$/.test(m[1]) && m[4] === '')) {
+        tokens[i] = f(m[2] + m[3]) >= 2 && f(m[2] + m[3]) > f(m[2]) ? `${m[1]}${m[2]}${m[3]}${m[4]}` : `${m[1]}${m[2]}\u05BE${m[3]}${m[4]}`;
         changed = true;
         continue;
       }
@@ -589,7 +601,7 @@
         continue;
       }
       m = t.match(/^[37ז](["״”']?[.,]?)$/);
-      if (m && i > 0 && /[\u05D0-\u05EA]$/.test(tokens[i - 1]) && (m[1] || i === tokens.length - 1)) {
+      if (m && i > 0 && !CHAPTER_WORD.test(tokens[i - 1]) && /[\u05D0-\u05EA]$/.test(tokens[i - 1]) && (m[1] || i === tokens.length - 1)) {
         tokens[i - 1] += `?${m[1]}`;
         tokens[i] = '';
         changed = true;
@@ -606,7 +618,7 @@
     const newChapter = (title) => { cur = { title, blocks: [] }; chapters.push(cur); };
     let chars = 0;
     for (const b of blocks) {
-      const starts = o.splitChapters && b.type === 'h' && b.level === top && cur && cur.blocks.some((x) => x.type !== 'h');
+      const starts = o.splitChapters && b.type === 'h' && b.level === top && cur && cur.blocks.some((x) => x.type !== 'h' && x.type !== 'img');
       const tooBig = o.splitChapters && cur && chars > 120000 && b.type !== 'h';
       if (!cur || starts || tooBig) { newChapter(b.type === 'h' ? b.text : (cur ? `${cur.title} (cont.)` : 'Start')); chars = 0; }
       cur.blocks.push(b);
