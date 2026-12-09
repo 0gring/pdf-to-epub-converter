@@ -75,6 +75,9 @@ function parseArgs(argv) {
       case '--ocr': ocr.mode = next(); break;
       case '--lang': case '--langs': ocr.langs = next(); break;
       case '--lang-dir': ocr.langDir = path.resolve(next()); break;
+      case '--psm': ocr.psm = parseInt(next(), 10); break;
+      case '--ocr-scale': ocr.scale = parseFloat(next()); break;
+      case '--no-fill': ocr.fillGaps = false; break;
       case '--keep-headers': conv.removeHeadersFooters = false; break;
       case '--no-ocr-correct': conv.ocrCorrect = false; break;
       case '--no-context': conv.contextCorrect = false; break;
