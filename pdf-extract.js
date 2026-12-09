@@ -370,7 +370,8 @@
     for (let y = 0; y < H; y++) {
       if (rowInk[y] > 0.02) {
         const b = bands[bands.length - 1];
-        if (b && y - b.y1 <= 1) b.y1 = y; else bands.push({ y0: y, y1: y });
+        // a thin gap inside a short band (between a letter's parts) does not end it; a gap between two lines does
+        if (b && (y - b.y1 <= 1 || (y - b.y1 <= 2 && (y - b.y0) * f < lineH * 0.9))) b.y1 = y; else bands.push({ y0: y, y1: y });
       }
     }
     let redone = 0;
@@ -382,7 +383,13 @@
       let inked = 0;
       let covered = 0;
       const inBand = raw.filter((l) => Math.min(l.y1, y1) - Math.max(l.y0, y0) > Math.min(l.y1 - l.y0, y1 - y0) * 0.5);
-      const spans = inBand.flatMap((l) => l.words.map((w) => [w.x0, w.x1]));
+      // lines read with very low confidence are thrown away later (see ocrCanvas): they do not cover the band
+      const kept = inBand.filter((l) => {
+        const text = l.words.map((w) => w.text).join(' ');
+        const conf = l.words.reduce((n, w) => n + w.conf * w.text.length, 0) / Math.max(1, text.length);
+        return !((conf < 45 && !/\p{L}{2}/u.test(text)) || conf < 25);
+      });
+      const spans = kept.flatMap((l) => l.words.map((w) => [w.x0, w.x1]));
       for (let x = cx0; x < cx1; x++) {
         let ink = false;
         for (let y = b.y0; y <= b.y1 && !ink; y++) if (lum(x, y) < inkBelow) ink = true;
@@ -391,7 +398,7 @@
         const X = x * f + f / 2;
         if (spans.some(([a, c]) => X >= a - lineH * 0.5 && X <= c + lineH * 0.5)) covered++;
       }
-      if (inked < (cx1 - cx0) * 0.08 || covered >= inked * 0.8) continue;
+      if (inked < (cx1 - cx0) * 0.04 || covered >= inked * 0.8) continue;
       redone++;
       const pad = Math.round(lineH * 0.3);
       const rx = Math.max(0, bx0 - pad);
@@ -426,8 +433,8 @@
       }
       const letters = (ws) => ws.reduce((n, w) => n + (w.text.match(/\p{L}/gu) || []).length, 0);
       const meanConf = got.length ? got.reduce((n, w) => n + w.conf, 0) / got.length : 0;
-      const old = inBand.flatMap((l) => l.words);
-      if (meanConf < 60 || letters(got) < Math.max(3, letters(old) * 1.15)) continue;
+      const old = kept.flatMap((l) => l.words);
+      if (meanConf < (old.length ? 60 : 50) || letters(got) < Math.max(3, letters(old) * 1.15)) continue;
       // the new reading is clearly fuller: it takes the place of whatever was recognised in this band (keeping the
       // reading order, which follows columns), or goes before the first line below it
       const gy0 = Math.min(...got.map((w) => w.y0));
@@ -528,7 +535,7 @@
       }
 
       if (!(o.ocr && o.ocr.fillGaps === false)) await fillMissedLines(canvas, raw, worker, o);
-      const ordered = splitColumns(splitRows(raw));
+      const ordered = splitColumns(joinFragments(splitRows(raw)));
       const lines = [];
       let confSum = 0;
       let confChars = 0;
@@ -643,6 +650,64 @@
       }
     }
     return out;
+  }
+
+  // On a tilted or curved page (a photo of a book) Tesseract may cut one line into two pieces side by side,
+  // a little apart in height, and put them in different places of the reading order. Join such pieces again:
+  // they touch end to end, sit at nearly the same height and together are no wider than a normal line.
+  function joinFragments(raw) {
+    if (raw.length < 4) return raw;
+    const box = (l) => ({ x0: Math.min(...l.words.map((w) => w.x0)), x1: Math.max(...l.words.map((w) => w.x1)), y0: Math.min(...l.words.map((w) => w.y0)), y1: Math.max(...l.words.map((w) => w.y1)) });
+    const h = [...raw.map((l) => l.rowH)].sort((a, b) => a - b)[Math.floor(raw.length / 2)] || 20;
+    const widths = raw.map((l) => { const b = box(l); return b.x1 - b.x0; }).sort((a, b) => a - b);
+    const lineW = widths[Math.floor(widths.length * 0.75)];
+    const pairs = [];
+    for (let i = 0; i < raw.length; i++) {
+      for (let j = 0; j < raw.length; j++) {
+        if (i === j) continue;
+        const a = box(raw[i]); // the left piece
+        const b = box(raw[j]); // the right piece
+        const gap = b.x0 - a.x1;
+        if (gap < -h * 0.3 || gap > h * 2.5) continue;
+        const dy = Math.abs((a.y0 + a.y1) / 2 - (b.y0 + b.y1) / 2);
+        if (dy > h * 0.75) continue;
+        if (b.x1 - a.x0 > lineW * 1.08) continue;
+        // nothing else may lie between them at that height
+        pairs.push({ i, j, dy });
+      }
+    }
+    if (!pairs.length) return raw;
+    pairs.sort((p, q) => p.dy - q.dy);
+    const used = new Set();
+    const out = [...raw];
+    for (const { i, j } of pairs) {
+      if (used.has(i) || used.has(j)) continue;
+      used.add(i); used.add(j);
+      const L = raw[i];
+      const R = raw[j];
+      const text = L.words.map((w) => w.text).join('') + R.words.map((w) => w.text).join('');
+      const rtl = count(text, RTL_CHARS) > count(text, LTR_CHARS);
+      const words = rtl ? [...R.words, ...L.words] : [...L.words, ...R.words];
+      // a cut through the middle of a word leaves no gap: glue its two halves together again
+      const lw = L.words.reduce((m, w) => (w.x1 > m.x1 ? w : m));
+      const rw = R.words.reduce((m, w) => (w.x0 < m.x0 ? w : m));
+      if (rw.x0 - lw.x1 < h * 0.2 || /[-־]$/.test(rtl ? rw.text : lw.text) || /^[-־]/.test(rtl ? lw.text : rw.text)) {
+        const [first, second] = rtl ? [rw, lw] : [lw, rw];
+        const k = words.indexOf(first);
+        if (words[k + 1] === second) {
+          words.splice(k, 2, Object.assign({}, first, {
+            text: first.text + second.text, x0: Math.min(lw.x0, rw.x0), x1: Math.max(lw.x1, rw.x1),
+            y0: Math.min(lw.y0, rw.y0), y1: Math.max(lw.y1, rw.y1), conf: Math.min(first.conf, second.conf),
+            alts: first.alts && second.alts ? [...first.alts, ...second.alts] : null,
+          }));
+        }
+      }
+      const main = L.words.length >= R.words.length ? L : R;
+      const merged = Object.assign({}, main, { words, y0: Math.min(L.y0, R.y0), y1: Math.max(L.y1, R.y1) });
+      out[Math.min(i, j)] = merged;
+      out[Math.max(i, j)] = null;
+    }
+    return out.filter(Boolean);
   }
 
   // Tesseract often reads narrow-gutter columns as one wide line. Find gutters (word gaps that recur at the
