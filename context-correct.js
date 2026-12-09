@@ -212,6 +212,12 @@
     return { pre, core, post, cands: new Map(list) };
   }
 
+  // a zero-delay pause (setTimeout is slowed to 4 ms when nested; a message is not)
+  function yieldToPage() {
+    if (typeof MessageChannel === 'undefined') return new Promise((r) => setTimeout(r, 0));
+    return new Promise((r) => { const ch = new MessageChannel(); ch.port1.onmessage = () => r(); ch.port2.postMessage(0); });
+  }
+
   // ---------------------------------------------------------------------------------------------------------
   // Corrects the OCR'd lines of `pages` in place: line.lmText gets the corrected text (same tokens, so per-word
   // confidences stay aligned). onProgress(fraction, message).
@@ -220,6 +226,7 @@
     const lines = [];
     for (const p of pages) if (p.ocr) for (const l of [...p.lines].sort((a, b) => a.top - b.top)) if (l.walts) lines.push(l);
     if (!lines.length) return { changed: 0, checked: 0 };
+    const pageCount = pages.filter((p) => p.ocr).length;
     const { session, tokenizer } = await load(progress);
 
     // the book's words: a candidate must be a real word (model vocabulary, or seen twice in the book)
@@ -235,70 +242,84 @@
     }
     const known = (w) => tokenizer.words.has(w) || (freq.get(w) || 0) >= 2;
 
-    // jobs: one per (word, candidate); each candidate token is masked in turn
-    const items = [];
-    const rows = [];
-    words.forEach((w, wi) => {
-      const c = candidates(w.text, w.alts, w.conf, known);
-      if (!c) return;
-      const left = words.slice(Math.max(0, wi - CONTEXT_WORDS), wi).map((x) => x.text).join(' ');
-      const right = words.slice(wi + 1, wi + 1 + CONTEXT_WORDS).map((x) => x.text).join(' ');
-      const leftIds = tokenizer.encode(left);
-      const rightIds = tokenizer.encode(right);
-      const item = { w, c, scores: new Map() };
-      items.push(item);
-      for (const cand of c.cands.keys()) {
-        const mid = tokenizer.encode(cand);
-        let l = leftIds;
-        let r = rightIds;
-        const room = MAX_TOKENS - 2 - mid.length;
-        while (l.length + r.length > room) { if (l.length > r.length) l = l.slice(1); else r = r.slice(0, -1); }
-        const ids = [tokenizer.cls, ...l, ...mid, ...r, tokenizer.sep];
-        item.scores.set(cand, 0);
-        mid.forEach((tokId, k) => rows.push({ item, cand, ids, pos: 1 + l.length + k, target: tokId }));
-      }
-    });
-
-    // score in batches of similar length
-    rows.sort((a, b) => a.ids.length - b.ids.length);
-    for (let s = 0; s < rows.length; s += BATCH) {
-      const batch = rows.slice(s, s + BATCH);
-      const L = Math.max(...batch.map((r) => r.ids.length));
-      const ids = new BigInt64Array(batch.length * L).fill(BigInt(tokenizer.pad));
-      const am = new BigInt64Array(batch.length * L);
-      const mp = new BigInt64Array(batch.length);
-      const tg = new BigInt64Array(batch.length);
-      batch.forEach((r, b) => {
-        r.ids.forEach((id, j) => { ids[b * L + j] = BigInt(j === r.pos ? tokenizer.mask : id); am[b * L + j] = 1n; });
-        mp[b] = BigInt(r.pos);
-        tg[b] = BigInt(r.target);
-      });
-      const out = await session.run({
-        input_ids: new global.ort.Tensor('int64', ids, [batch.length, L]),
-        attention_mask: new global.ort.Tensor('int64', am, [batch.length, L]),
-        mask_pos: new global.ort.Tensor('int64', mp, [batch.length]),
-        target: new global.ort.Tensor('int64', tg, [batch.length]),
-      });
-      const lp = out.logp.data;
-      batch.forEach((r, b) => r.item.scores.set(r.cand, r.item.scores.get(r.cand) + lp[b]));
-      progress(Math.min(1, (s + BATCH) / rows.length), `Checking OCR words against their context (${Math.min(rows.length, s + BATCH)} of ${rows.length})`);
-    }
-
-    // decide: language model score + OCR evidence; change only when clearly better
+    // Work through the book a slice at a time (a few thousand words, ~10 pages): a long book never holds all
+    // its jobs in memory at once, the page stays responsive and the progress moves steadily.
     let changed = 0;
+    let checked = 0;
     const edits = new Map(); // line -> tokens
-    for (const it of items) {
-      const total = (cand) => it.scores.get(cand) + it.c.cands.get(cand);
-      let best = it.c.core;
-      for (const cand of it.c.cands.keys()) if (total(cand) > total(best)) best = cand;
-      if (best === it.c.core || total(best) - total(it.c.core) <= MARGIN) continue;
-      const l = it.w.line;
-      if (!edits.has(l)) edits.set(l, l.text.split(' '));
-      edits.get(l)[it.w.i] = it.c.pre + best + it.c.post;
-      changed++;
+    const SLICE = 3000;
+    for (let from = 0; from < words.length; from += SLICE) {
+      await new Promise((r) => setTimeout(r, 0)); // a real pause: lets the browser paint
+      const page = Math.min(pageCount, 1 + Math.floor((from / words.length) * pageCount));
+      progress(from / words.length, `Checking OCR words against their context (page ${page} of ${pageCount})`);
+      // jobs: one per (word, candidate); each candidate token is masked in turn
+      const items = [];
+      const rows = [];
+      for (let wi = from; wi < Math.min(words.length, from + SLICE); wi++) {
+        const w = words[wi];
+        const c = candidates(w.text, w.alts, w.conf, known);
+        if (!c) continue;
+        const left = words.slice(Math.max(0, wi - CONTEXT_WORDS), wi).map((x) => x.text).join(' ');
+        const right = words.slice(wi + 1, wi + 1 + CONTEXT_WORDS).map((x) => x.text).join(' ');
+        const leftIds = tokenizer.encode(left);
+        const rightIds = tokenizer.encode(right);
+        const item = { w, c, scores: new Map() };
+        items.push(item);
+        for (const cand of c.cands.keys()) {
+          const mid = tokenizer.encode(cand);
+          let l = leftIds;
+          let r = rightIds;
+          const room = MAX_TOKENS - 2 - mid.length;
+          while (l.length + r.length > room) { if (l.length > r.length) l = l.slice(1); else r = r.slice(0, -1); }
+          const ids = [tokenizer.cls, ...l, ...mid, ...r, tokenizer.sep];
+          item.scores.set(cand, 0);
+          mid.forEach((tokId, k) => rows.push({ item, cand, ids, pos: 1 + l.length + k, target: tokId }));
+        }
+      }
+
+      // score in batches of similar length
+      rows.sort((x, y) => x.ids.length - y.ids.length);
+      for (let s0 = 0; s0 < rows.length; s0 += BATCH) {
+        const batch = rows.slice(s0, s0 + BATCH);
+        const L = Math.max(...batch.map((r) => r.ids.length));
+        const ids = new BigInt64Array(batch.length * L).fill(BigInt(tokenizer.pad));
+        const am = new BigInt64Array(batch.length * L);
+        const mp = new BigInt64Array(batch.length);
+        const tg = new BigInt64Array(batch.length);
+        batch.forEach((r, bi) => {
+          r.ids.forEach((id, j) => { ids[bi * L + j] = BigInt(j === r.pos ? tokenizer.mask : id); am[bi * L + j] = 1n; });
+          mp[bi] = BigInt(r.pos);
+          tg[bi] = BigInt(r.target);
+        });
+        const out = await session.run({
+          input_ids: new global.ort.Tensor('int64', ids, [batch.length, L]),
+          attention_mask: new global.ort.Tensor('int64', am, [batch.length, L]),
+          mask_pos: new global.ort.Tensor('int64', mp, [batch.length]),
+          target: new global.ort.Tensor('int64', tg, [batch.length]),
+        });
+        const lp = out.logp.data;
+        // the model runs on this page's own thread: let the page repaint and answer clicks between batches
+        await yieldToPage();
+        batch.forEach((r, bi) => r.item.scores.set(r.cand, r.item.scores.get(r.cand) + lp[bi]));
+        const done = from + (Math.min(words.length, from + SLICE) - from) * Math.min(1, (s0 + BATCH) / rows.length);
+        progress(done / words.length, `Checking OCR words against their context (page ${Math.min(pageCount, 1 + Math.floor((done / words.length) * pageCount))} of ${pageCount})`);
+      }
+
+      // decide: language model score + OCR evidence; change only when clearly better
+      for (const it of items) {
+        const total = (cand) => it.scores.get(cand) + it.c.cands.get(cand);
+        let best = it.c.core;
+        for (const cand of it.c.cands.keys()) if (total(cand) > total(best)) best = cand;
+        if (best === it.c.core || total(best) - total(it.c.core) <= MARGIN) continue;
+        const l = it.w.line;
+        if (!edits.has(l)) edits.set(l, l.text.split(' '));
+        edits.get(l)[it.w.i] = it.c.pre + best + it.c.post;
+        changed++;
+      }
+      checked += items.length;
     }
     for (const l of lines) l.lmText = edits.has(l) ? edits.get(l).join(' ') : l.text;
-    return { changed, checked: items.length };
+    return { changed, checked };
   }
 
   global.ContextCorrect = { load, correctPages, WordPiece, candidates, MODEL_URL };

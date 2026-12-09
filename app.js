@@ -8,7 +8,7 @@
   const R = window.EpubReader;
   const MM = R.MM;
   const STORE_KEY = 'pdf-to-epub-settings';
-  const VERSION = '2026-12-09b'; // shown in the panel, so it is clear which version ran
+  const VERSION = '2026-12-09c'; // shown in the panel, so it is clear which version ran
 
   let extracted = null; // raw lines/pictures from the PDF (kept so conversion options re-run instantly)
   let structured = null; // book structure for the EPUB
@@ -351,6 +351,21 @@
   }
 
   // ---- loading ------------------------------------------------------------------------------------------------
+  // progress with an estimate of the time left (a long book takes a while); a new phase starts its own clock
+  let phase = null;
+  function progressStatus(f, msg) {
+    const now = Date.now();
+    if (!phase || f < phase.f - 0.05) phase = { t0: now, f0: f, f };
+    phase.f = f;
+    let left = '';
+    const done = f - phase.f0;
+    if (done > 0.02 && now - phase.t0 > 15000 && f < 0.995) {
+      const min = ((now - phase.t0) / done) * (1 - f) / 60000;
+      left = min < 1 ? ' · less than a minute left' : ` · about ${Math.round(min)} min left`;
+    }
+    status(`${msg} (${Math.round(f * 100)}%${left})`);
+  }
+
   function status(msg) {
     $('status').hidden = !msg;
     $('status').textContent = msg;
@@ -372,7 +387,7 @@
   async function extract() {
     const run = ++extractRun;
     if (source === 'epub') {
-      const onProgress = (f, msg) => { if (run === extractRun) status(`${msg} (${Math.round(f * 100)}%)`); };
+      const onProgress = (f, msg) => { if (run === extractRun) progressStatus(f, msg); };
       if (!epubAn) epubAn = await EpubEnhance.openEpub(pdfData.slice());
       const ocrPages = settings.ocrMode === 'off' ? [] : await EpubEnhance.ocrEpub(epubAn, { ocr: ocrOptions(), onProgress });
       if (run !== extractRun) return false;
@@ -387,7 +402,7 @@
           keepImages: true,
           password: pdfPassword,
           ocr: ocrOptions(),
-          onProgress: (f, msg) => { if (run === extractRun) status(`${msg} (${Math.round(f * 100)}%)`); },
+          onProgress: (f, msg) => { if (run === extractRun) progressStatus(f, msg); },
         });
         if (run !== extractRun) return false;
         extracted = result;
@@ -409,7 +424,7 @@
     if (pages.every((p) => !p.ocr || p.lines.every((l) => l.lmText !== undefined || !l.walts))) return; // done already
     try {
       contextInfo = await ContextCorrect.correctPages(pages, (f, msg) => {
-        if (run === undefined || run === extractRun) status(`${msg} (${Math.round(f * 100)}%)`);
+        if (run === undefined || run === extractRun) progressStatus(f, msg);
       });
     } catch (err) {
       console.error(err);

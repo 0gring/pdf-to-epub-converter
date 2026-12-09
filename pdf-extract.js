@@ -471,6 +471,19 @@
   }
 
   // Line the alternatives up with the word as recognised (they may come in visual order for right-to-left text).
+  // Only alternatives of some weight are ever used (context-correct.js ignores those under 12): keep just those,
+  // and nothing for a word that has none. On a long book this saves hundreds of MB.
+  function compactAlts(alts) {
+    if (!alts) return null;
+    let any = false;
+    const out = alts.map((p) => {
+      const keep = [p[0], ...p.slice(1).filter((x) => x[1] >= 12)];
+      if (keep.length > 1) any = true;
+      return keep;
+    });
+    return any ? out : null;
+  }
+
   function alignChoices(text, positions) {
     if (!positions || !text) return null;
     positions = positions.filter((p) => p[0][0].trim()); // the space before/after the word has a group too
@@ -561,7 +574,7 @@
           ocr: true,
           conf,
           wconf: seg.words.map((w) => w.conf), // per word, in the order of `text` (used by the book dictionary)
-          walts: seg.words.map((w) => w.alts || null), // per word: per character [[char, confidence], ...] (context correction)
+          walts: seg.words.map((w) => compactAlts(w.alts)), // per word: per character [[char, confidence], ...] (context correction)
         });
       }
 
