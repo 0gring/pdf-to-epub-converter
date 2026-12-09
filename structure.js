@@ -192,6 +192,11 @@
             CHAPTER_WORD.test(text) && !/[.,;]["”״']?$/.test(text)) {
           level = Math.max(1, outlineDepth + 1);
         }
+        // a short OCR'd line with space above and below, a little bigger than the text, not ending like a sentence
+        if (!level && first.ocr && pr.lines.length === 1 && text.length < 70 && pr.apart && first.size >= bodySize * 1.08 &&
+            !/[.,;:!?]["”״']?$/.test(text)) {
+          level = Math.min(4, Math.max(2, outlineDepth + headingSizes.length + 1));
+        }
         // a short, all-bold line standing on its own, at body size or bigger
         if (!level && pr.lines.length <= 2 && text.length < 90 && first.size >= bodySize - 0.3 &&
             runs.every((r) => r.b || !r.text.trim()) && !/[.,;]$/.test(text) && pr.standalone) {
@@ -267,7 +272,7 @@
           const next = ordered[nextIdx];
           const gapBefore = prevLine ? (l.base - prevLine.base) / prevLine.size : 99;
           const gapAfter = next && next.kind === 'line' ? (next.l.base - l.base) / l.size : 99;
-          para = { lines: [l], page: pi, outlineLevel: outlineMarks.get(l) || 0, standalone: gapBefore > lineGap * 1.3 || gapAfter > lineGap * 1.3 };
+          para = { lines: [l], page: pi, outlineLevel: outlineMarks.get(l) || 0, standalone: gapBefore > lineGap * 1.3 || gapAfter > lineGap * 1.3, apart: gapBefore > lineGap * 1.3 && gapAfter > lineGap * 1.3 };
         } else {
           para.lines.push(l);
         }
@@ -566,6 +571,10 @@
     const f = (w) => freq.get(keyOf(w)) || 0;
     let changed = false;
     for (let i = 0; i < tokens.length; i++) {
+      // the page edge or a shadow read as "|", and a dash read as "="
+      if (/^[|¦]+$/.test(tokens[i])) { tokens[i] = ''; changed = true; continue; }
+      if (/^[|¦]+./.test(tokens[i]) || /.[|¦]+$/.test(tokens[i])) { tokens[i] = tokens[i].replace(/^[|¦]+|[|¦]+$/g, ''); changed = true; }
+      if (tokens[i] === '=' && i > 0 && i < tokens.length - 1) { tokens[i] = '\u2013'; changed = true; continue; }
       const t = tokens[i];
       let m = t.match(/^([^\u05D0-\u05EA]*)([\u05D0-\u05EA]{2,})["״”']([\u05D0-\u05EA]{2,})([^\u05D0-\u05EA]*)$/);
       if (m && f(m[2]) >= 2 && f(m[3]) >= 2 && f(m[2] + m[3]) === 0) {

@@ -21,6 +21,14 @@
   const LTR_CHARS = /[A-Za-zÀ-ɏͰ-ϿЀ-ӿ]/g;
   const count = (s, re) => (s.match(re) || []).length;
 
+  // A title that is really a file name ("2026_12_09_Book name.pdf", which "Print to PDF" writes) is cleaned up.
+  function cleanTitle(t) {
+    let s = String(t || '').trim();
+    if (!/\.(pdf|docx?|epub|txt|html?)$/i.test(s) && !/^\d{4}[_-]\d{2}[_-]\d{2}/.test(s)) return s;
+    s = s.replace(/\.(pdf|docx?|epub|txt|html?)$/i, '').replace(/^\d{4}[_-]\d{2}[_-]\d{2}[_\s-]*/, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    return s;
+  }
+
   // ---------------------------------------------------------------------------------------------------------
   async function extractPdf(data, options) {
     const o = Object.assign({ imageScale: 2.5, keepImages: true, password: undefined, onProgress: () => {} }, options);
@@ -59,7 +67,7 @@
     } catch (_) { /* no cover */ }
     o.onProgress(1, 'Done');
     const result = {
-      title: (info.Title || '').trim(),
+      title: cleanTitle(info.Title),
       author: (info.Author || '').trim(),
       language: (info.Language || '').trim(),
       numPages: pdf.numPages,
@@ -311,9 +319,125 @@
       // a failed start must not stay cached
       o.ocrWorker.catch(() => { o.ocrWorker = null; });
       // ask the LSTM for its alternatives per character (used to correct look-alike letters from context)
-      o.ocrWorker = o.ocrWorker.then(async (w) => { try { await w.setParameters({ lstm_choice_mode: '2' }); } catch (_) { /* older core */ } return w; });
+      // page segmentation: 3 = full layout analysis. (Tesseract.js defaults to 6, "one uniform block", which merges
+      // lines of curved or slightly tilted book pages.)
+      o.ocrWorker = o.ocrWorker.then(async (w) => {
+        try { await w.setParameters({ lstm_choice_mode: '2', tessedit_pageseg_mode: String(o.ocr.psm || 3) }); } catch (_) { /* older core */ }
+        return w;
+      });
     }
     return o.ocrWorker;
+  }
+
+  // Tesseract sometimes drops a line, or the start of one, on curved or tilted book pages (which lines it drops
+  // changes with tiny differences in the image). Find text rows on the page (rows with ink) that no recognised
+  // line covers, or covers only partly, read just that strip again as a single line, and keep the fuller reading.
+  async function fillMissedLines(canvas, raw, worker, o) {
+    if (raw.length < 3) return;
+    const words = raw.flatMap((l) => l.words);
+    const hs = raw.map((l) => l.y1 - l.y0).sort((a, b) => a - b);
+    const lineH = hs[Math.floor(hs.length / 2)];
+    const xs0 = words.map((w) => w.x0).sort((a, b) => a - b);
+    const xs1 = words.map((w) => w.x1).sort((a, b) => a - b);
+    const bx0 = xs0[Math.floor(xs0.length * 0.02)];
+    const bx1 = xs1[Math.floor(xs1.length * 0.98)];
+    if (!(bx1 > bx0)) return;
+    const f = 4; // work on a quarter-size image
+    const W = Math.ceil(canvas.width / f);
+    const H = Math.ceil(canvas.height / f);
+    const small = document.createElement('canvas');
+    small.width = W;
+    small.height = H;
+    const sctx = small.getContext('2d');
+    sctx.drawImage(canvas, 0, 0, W, H);
+    const px = sctx.getImageData(0, 0, W, H).data;
+    small.width = small.height = 0;
+    const lum = (x, y) => { const i = (y * W + x) * 4; return (px[i] * 299 + px[i + 1] * 587 + px[i + 2] * 114) / 1000; };
+    const sample = [];
+    for (let i = 0; i < px.length; i += 4 * 53) sample.push((px[i] * 299 + px[i + 1] * 587 + px[i + 2] * 114) / 1000);
+    sample.sort((a, b) => a - b);
+    const inkBelow = (sample[Math.floor(sample.length * 0.9)] || 255) - 70;
+    const cx0 = Math.floor(bx0 / f);
+    const cx1 = Math.ceil(bx1 / f);
+    const rowInk = [];
+    for (let y = 0; y < H; y++) {
+      let n = 0;
+      for (let x = cx0; x < cx1; x++) if (lum(x, y) < inkBelow) n++;
+      rowInk.push(n / Math.max(1, cx1 - cx0));
+    }
+    // bands of inked rows, the height of a text line
+    const bands = [];
+    for (let y = 0; y < H; y++) {
+      if (rowInk[y] > 0.02) {
+        const b = bands[bands.length - 1];
+        if (b && y - b.y1 <= 1) b.y1 = y; else bands.push({ y0: y, y1: y });
+      }
+    }
+    let redone = 0;
+    for (const b of bands) {
+      const y0 = b.y0 * f;
+      const y1 = (b.y1 + 1) * f;
+      if (y1 - y0 < lineH * 0.45 || y1 - y0 > lineH * 2.6 || redone >= 12) continue;
+      // inked width of the band vs width covered by recognised words that sit in it
+      let inked = 0;
+      let covered = 0;
+      const inBand = raw.filter((l) => Math.min(l.y1, y1) - Math.max(l.y0, y0) > Math.min(l.y1 - l.y0, y1 - y0) * 0.5);
+      const spans = inBand.flatMap((l) => l.words.map((w) => [w.x0, w.x1]));
+      for (let x = cx0; x < cx1; x++) {
+        let ink = false;
+        for (let y = b.y0; y <= b.y1 && !ink; y++) if (lum(x, y) < inkBelow) ink = true;
+        if (!ink) continue;
+        inked++;
+        const X = x * f + f / 2;
+        if (spans.some(([a, c]) => X >= a - lineH * 0.5 && X <= c + lineH * 0.5)) covered++;
+      }
+      if (inked < (cx1 - cx0) * 0.08 || covered >= inked * 0.8) continue;
+      redone++;
+      const pad = Math.round(lineH * 0.3);
+      const rx = Math.max(0, bx0 - pad);
+      const ry = Math.max(0, y0 - pad);
+      const rw = Math.min(canvas.width, bx1 + pad) - rx;
+      const rh = Math.min(canvas.height, y1 + pad) - ry;
+      const crop = document.createElement('canvas');
+      crop.width = rw;
+      crop.height = rh;
+      crop.getContext('2d').drawImage(canvas, rx, ry, rw, rh, 0, 0, rw, rh);
+      let data;
+      try {
+        await worker.setParameters({ tessedit_pageseg_mode: '7' }); // a single text line
+        ({ data } = await worker.recognize(crop, {}, { blocks: true, text: false, hocr: true }));
+      } finally {
+        await worker.setParameters({ tessedit_pageseg_mode: String(o.ocr.psm || 3) });
+        crop.width = crop.height = 0;
+      }
+      const alts = parseChoices(data.hocr);
+      const got = [];
+      for (const bl of data.blocks || []) {
+        for (const para of bl.paragraphs || []) {
+          for (const line of para.lines || []) {
+            for (const w of line.words || []) {
+              const text = (w.text || '').replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '').trim();
+              if (!text) continue;
+              got.push({ text, x0: w.bbox.x0 + rx, x1: w.bbox.x1 + rx, y0: w.bbox.y0 + ry, y1: w.bbox.y1 + ry, conf: w.confidence,
+                alts: alignChoices(text, alts.get(`${w.bbox.x0},${w.bbox.y0},${w.bbox.x1},${w.bbox.y1}`)) });
+            }
+          }
+        }
+      }
+      const letters = (ws) => ws.reduce((n, w) => n + (w.text.match(/\p{L}/gu) || []).length, 0);
+      const meanConf = got.length ? got.reduce((n, w) => n + w.conf, 0) / got.length : 0;
+      const old = inBand.flatMap((l) => l.words);
+      if (meanConf < 60 || letters(got) < Math.max(3, letters(old) * 1.15)) continue;
+      // the new reading is clearly fuller: it takes the place of whatever was recognised in this band (keeping the
+      // reading order, which follows columns), or goes before the first line below it
+      const gy0 = Math.min(...got.map((w) => w.y0));
+      const gy1 = Math.max(...got.map((w) => w.y1));
+      const line = { words: got, rowH: lineH, base: gy1 - (gy1 - gy0) * 0.2, y0: gy0, y1: gy1, refilled: true };
+      let at = inBand.length ? raw.indexOf(inBand[0]) : raw.findIndex((l) => l.y0 > gy0);
+      for (const l of inBand) raw.splice(raw.indexOf(l), 1);
+      if (inBand.length) at = Math.min(at, raw.length);
+      if (at < 0) raw.push(line); else raw.splice(at, 0, line);
+    }
   }
 
   // hOCR with lstm_choice_mode=2 lists, for each character of a word, the LSTM's alternatives with confidences.
@@ -354,7 +478,7 @@
 
   async function ocrPage(page, rotation, vp, o) {
     // about 300 dpi, capped so huge pages stay within memory
-    const scale = Math.min(300 / 72, 4200 / Math.max(vp.width, vp.height));
+    const scale = (o.ocr && o.ocr.scale) || Math.min(300 / 72, 4200 / Math.max(vp.width, vp.height));
     const canvas = await renderPage(page, scale, rotation);
     try {
       return await ocrCanvas(canvas, scale, o);
@@ -403,6 +527,7 @@
         }
       }
 
+      if (!(o.ocr && o.ocr.fillGaps === false)) await fillMissedLines(canvas, raw, worker, o);
       const ordered = splitColumns(splitRows(raw));
       const lines = [];
       let confSum = 0;
@@ -474,7 +599,7 @@
       // pictures: Tesseract does not report them, so look for large inked areas that are not text
       if (o.keepImages) {
         const textBoxes = lines.filter((l) => /\p{L}{2}/u.test(l.text)).map((l) => l);
-        for (const b of detectPictures(canvas, scale, textBoxes)) {
+        for (const b of mergePictures(detectPictures(canvas, scale, textBoxes))) {
           b.src = cropToDataUrl(canvas, b, scale);
           b.width = Math.round((b.right - b.left) * Math.min(scale, o.imageScale));
           b.height = Math.round((b.bottom - b.top) * Math.min(scale, o.imageScale));
@@ -599,6 +724,29 @@
       if (r.full) { flushZone(); out.push(...r.segs); } else zone.push(...r.segs);
     }
     flushZone();
+    return out;
+  }
+
+  // An illustration is often found as several pieces (light areas split it): join pieces that overlap
+  // sideways and sit close together vertically, into one picture.
+  function mergePictures(boxes) {
+    const out = boxes.map((b) => Object.assign({}, b));
+    for (let changed = true; changed;) {
+      changed = false;
+      for (let i = 0; i < out.length && !changed; i++) {
+        for (let j = i + 1; j < out.length && !changed; j++) {
+          const a = out[i];
+          const b = out[j];
+          const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+          const gap = Math.max(a.top, b.top) - Math.min(a.bottom, b.bottom);
+          if (ox > 0.3 * Math.min(a.right - a.left, b.right - b.left) && gap < 24) {
+            out[i] = { left: Math.min(a.left, b.left), top: Math.min(a.top, b.top), right: Math.max(a.right, b.right), bottom: Math.max(a.bottom, b.bottom) };
+            out.splice(j, 1);
+            changed = true;
+          }
+        }
+      }
+    }
     return out;
   }
 
