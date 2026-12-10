@@ -135,8 +135,21 @@
         for (const c of cols) if (c.start <= st + bodySize) col = c;
         // a line that reaches past its column's end belongs to a full-width block
         if (endOf(l, p.width) > col.end + bodySize * 2) col = { start: col.start, end: Math.max(...cols.map((c) => c.end)) };
-        colOf.set(l, { start: col.start, end: col.end, w: p.width });
+        colOf.set(l, { start: col.start, end: col.end, w: p.width, col: col.start });
       }
+      // A photographed or curved page is not straight: its lines drift left or right down the page, so one
+      // margin for the whole page makes top lines look indented (or short). Scanned lines are measured against
+      // their neighbours in the same column instead: the margin is where the nearby lines start and end.
+      const body = p.lines.filter((l) => l.ocr && !drop.has(l) && Math.abs(l.size - bodySize) < bodySize * 0.2); // (OCR sizes are loose)
+      body.forEach((l, i) => {
+        const c = colOf.get(l);
+        const near = body.slice(Math.max(0, i - 5), i + 6).filter((x) => colOf.get(x).col === c.col);
+        if (near.length < 4) return;
+        const st = Math.min(...near.map((x) => startOf(x, p.width)));
+        const en = pct(near.map((x) => endOf(x, p.width)), 0.75); // (lines that end early are paragraph ends; a stray line can run long)
+        c.local = { start: Math.abs(st - c.start) < bodySize * 3 ? st : c.start, end: Math.abs(en - c.end) < bodySize * 3 ? en : c.end };
+      });
+      for (const l of body) { const c = colOf.get(l); if (c.local) Object.assign(c, c.local); }
     }
     const geo = (l) => {
       const c = colOf.get(l);
@@ -165,6 +178,10 @@
           } else if (o.joinHyphens && prev && startsHebrew && (pr.lines[i - 1].ocr || pr.lines[i - 1].ocrish) &&
               /[\u05D0-\u05EA]{2,}[ךד7]$/.test(lastWord) && (wordFreq.get(fixFinals(lastWord.slice(0, -1))) || 0) >= 2 && (wordFreq.get(lastWord) || 0) <= 1) {
             // OCR read a line-end maqaf as ך, ד or 7 (מכסה־ -> מכסהך, גס־ -> גסד): the word without it is a word of the book
+            prev.text = `${prev.text.slice(0, -1)}\u05BE`;
+          } else if (o.joinHyphens && prev && startsHebrew && (pr.lines[i - 1].ocr || pr.lines[i - 1].ocrish) && /[\u05D0-\u05EA]["״]$/.test(prev.text) &&
+              (runs.map((r) => r.text).join('').slice(0, -1).replace(/[\u05D0-\u05EA]["״][\u05D0-\u05EA]/g, '').match(/["“”״]/g) || []).length % 2 === 0) {
+            // a line-end maqaf read as a quote mark (דבר־ -> דבר"): a quote there could only open, with nothing after it
             prev.text = `${prev.text.slice(0, -1)}\u05BE`;
           } else if (o.joinHyphens && prev && /\p{L}[-\u2010\u00AD]$/u.test(prev.text) && /^\p{Ll}/u.test(first.text)) {
             prev.text = prev.text.slice(0, -1); // re-join a word the PDF split at the line end
@@ -260,7 +277,7 @@
         const a = para && para.lines[para.lines.length - 1];
         let brk = !para || outlineMarks.has(l) || para.outlineLevel;
         if (!brk) {
-          const samePage = para.page === pi && prevLine;
+          const samePage = !!prevLine && prevLine === a; // (a paragraph can start on the page before)
           // OCR measures sizes loosely (±15%), so only a clear change counts there
           const sizeChange = Math.abs(l.size - a.size) > Math.max(0.6, a.size * (l.ocr && a.ocr ? 0.25 : 0.12));
           const styleChange = (a.runs.every((r) => r.b) !== l.runs.every((r) => r.b)) && (l.text.length < 120 || a.text.length < 120);
@@ -269,7 +286,7 @@
           const wentUp = samePage && l.base < a.base - a.size * 0.5; // new column
           const gl = geo(l);
           const ga = geo(a);
-          const indent = gl.start > gl.colStart + bodySize * 0.9;
+          const indent = gl.start > gl.colStart + bodySize * (l.ocr ? 0.85 : 0.9); // (a scan measures it less exactly)
           // The previous line ended early on purpose only if the next line's first word would have fitted in
           // the space left (otherwise it is just ragged-right text wrapping).
           const room = ga.colEnd - ga.end;
@@ -612,6 +629,21 @@
     const f = (w) => freq.get(keyOf(w)) || 0;
     let changed = false;
     for (let i = 0; i < tokens.length; i++) {
+      // "פרק 1" read as "פרק [": a lone bracket or bar after a chapter word is the digit 1
+      if (i === 1 && i === tokens.length - 1 && /^[[\]|!lI]$/.test(tokens[i]) && CHAPTER_WORD.test(tokens[0])) { tokens[i] = '1'; changed = true; continue; }
+      // a closing quote mark read as a yod after the punctuation ("ישנו....י", "חושב..,,'י"): no word ends that way
+      let q = tokens[i].match(/^(.*[\u05D0-\u05EA][\u0591-\u05C7]*)([.,!?]+)['"״”]*י{1,2}['"״”]*$/);
+      if (q) {
+        const p = (q[2].match(/\./g) || []).length >= 2 && q[2].length >= 3 ? `${q[2].replace(/[.,]+$/, '').replace(/[.,]/g, '')}...` : q[2];
+        tokens[i] = `${q[1]}${p}"`;
+        changed = true;
+        continue;
+      }
+      // an ellipsis and its quote mark read as "..,\"\"", an opening quote doubled (\"\"פרנק), a bar before the punctuation (הערב|!)
+      q = tokens[i].match(/^(.*[\u05D0-\u05EA][\u0591-\u05C7]*)([.,]{3,})(["״”]{1,2})$/);
+      if (q && (q[2].match(/\./g) || []).length >= 2 && (q[2] !== '...' || q[3].length > 1)) { tokens[i] = `${q[1]}..."`; changed = true; }
+      if (/^["״”]{2}[\u05D0-\u05EA]/.test(tokens[i])) { tokens[i] = tokens[i].slice(1); changed = true; }
+      if (/[\u05D0-\u05EA][\u0591-\u05C7]*[|¦]+[.,!?;:"]+$/.test(tokens[i])) { tokens[i] = tokens[i].replace(/[|¦]+(?=[.,!?;:"]+$)/, ''); changed = true; }
       // the page edge or a shadow read as "|", and a dash read as "="
       if (/^[|¦]+$/.test(tokens[i])) { tokens[i] = ''; changed = true; continue; }
       if (/^[|¦]+./.test(tokens[i]) || /.[|¦]+$/.test(tokens[i])) { tokens[i] = tokens[i].replace(/^[|¦]+|[|¦]+$/g, ''); changed = true; }
