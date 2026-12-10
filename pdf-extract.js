@@ -22,8 +22,13 @@
   const count = (s, re) => (s.match(re) || []).length;
 
   // A title that is really a file name ("2026_12_09_Book name.pdf", which "Print to PDF" writes) is cleaned up.
+  // scanner apps write their own name (and a date) as the title and author: that is not the book's
+  const SCANNER = /^(camscanner|adobe scan|microsoft lens|office lens|genius scan|scanbot|tiny ?scanner|clear ?scan|notebloc|scanned (document|image)|scan|untitled|document|new document)\b/i;
+  function fromScanner(t) { return SCANNER.test(String(t || '').trim()); }
+
   function cleanTitle(t) {
     let s = String(t || '').trim();
+    if (fromScanner(s)) return '';
     if (!/\.(pdf|docx?|epub|txt|html?)$/i.test(s) && !/^\d{4}[_-]\d{2}[_-]\d{2}/.test(s)) return s;
     s = s.replace(/\.(pdf|docx?|epub|txt|html?)$/i, '').replace(/^\d{4}[_-]\d{2}[_-]\d{2}[_\s-]*/, '').replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
     return s;
@@ -68,7 +73,7 @@
     o.onProgress(1, 'Done');
     const result = {
       title: cleanTitle(info.Title),
-      author: (info.Author || '').trim(),
+      author: fromScanner(info.Author) ? '' : (info.Author || '').trim(),
       language: (info.Language || '').trim(),
       numPages: pdf.numPages,
       pages,
@@ -471,6 +476,36 @@
   }
 
   // Line the alternatives up with the word as recognised (they may come in visual order for right-to-left text).
+  // the page's tilt (radians): the median slope of the baselines of long lines
+  function pageTilt(data, width) {
+    const slopes = [];
+    for (const block of data.blocks || []) {
+      for (const para of block.paragraphs || []) {
+        for (const line of para.lines || []) {
+          const b = line.baseline;
+          if (!b || b.x1 - b.x0 < width * 0.3 || !(line.words || []).length) continue;
+          slopes.push(Math.atan2(b.y1 - b.y0, b.x1 - b.x0));
+        }
+      }
+    }
+    if (slopes.length < 5) return 0;
+    slopes.sort((a, b) => a - b);
+    return slopes[Math.floor(slopes.length / 2)];
+  }
+
+  function rotateCanvas(src, angle) {
+    const c = document.createElement('canvas');
+    c.width = src.width;
+    c.height = src.height;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.translate(c.width / 2, c.height / 2);
+    ctx.rotate(angle);
+    ctx.drawImage(src, -src.width / 2, -src.height / 2);
+    return c;
+  }
+
   // Only alternatives of some weight are ever used (context-correct.js ignores those under 12): keep just those,
   // and nothing for a word that has none. On a long book this saves hundreds of MB.
   function compactAlts(alts) {
@@ -513,6 +548,15 @@
     {
       const worker = await getOcrWorker(o);
       const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false, hocr: true });
+      // A photo of a page is often tilted: lines then come apart into pieces in the wrong order. Measure the
+      // tilt from the lines Tesseract found, turn the page straight and read it again.
+      if (!o._straightened) {
+        const angle = pageTilt(data, canvas.width);
+        if (Math.abs(angle) > 0.6 * Math.PI / 180) {
+          const straight = rotateCanvas(canvas, -angle);
+          try { return await ocrCanvas(straight, scale, Object.assign({}, o, { _straightened: true })); } finally { straight.width = straight.height = 0; }
+        }
+      }
       const altsByBox = parseChoices(data.hocr);
       const raw = [];
       const images = [];
