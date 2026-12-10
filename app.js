@@ -8,7 +8,7 @@
   const R = window.EpubReader;
   const MM = R.MM;
   const STORE_KEY = 'pdf-to-epub-settings';
-  const VERSION = '2026-12-10'; // shown in the panel, so it is clear which version ran
+  const VERSION = '2026-12-10b'; // shown in the panel, so it is clear which version ran
 
   let extracted = null; // raw lines/pictures from the PDF (kept so conversion options re-run instantly)
   let structured = null; // book structure for the EPUB
@@ -351,20 +351,41 @@
   }
 
   // ---- loading ------------------------------------------------------------------------------------------------
-  // progress with an estimate of the time left (a long book takes a while); a new phase starts its own clock
+  // progress with an estimate of the time left (a long book takes a while). The speed is measured over the
+  // last two minutes only, so a pause (the computer asleep, the tab in the background) does not distort it.
   let phase = null;
+  let wasHidden = false;
   function progressStatus(f, msg) {
     const now = Date.now();
-    if (!phase || f < phase.f - 0.05) phase = { t0: now, f0: f, f };
+    if (!phase || f < phase.f - 0.05) phase = { points: [] };
     phase.f = f;
+    phase.points.push([now, f]);
+    while (phase.points.length > 2 && now - phase.points[1][0] > 120000) phase.points.shift();
+    // a long gap between two updates is a pause, not work: measure only from after it
+    const last = phase.points[phase.points.length - 2];
+    if (last && now - last[0] > 60000) phase.points = [[now, f]];
+    const [t0, f0] = phase.points[0];
     let left = '';
-    const done = f - phase.f0;
-    if (done > 0.02 && now - phase.t0 > 15000 && f < 0.995) {
-      const min = ((now - phase.t0) / done) * (1 - f) / 60000;
+    if (f - f0 > 0.005 && now - t0 > 15000 && f < 0.995) {
+      const min = ((now - t0) / (f - f0)) * (1 - f) / 60000;
       left = min < 1 ? ' · less than a minute left' : ` · about ${Math.round(min)} min left`;
     }
-    status(`${msg} (${Math.round(f * 100)}%${left})`);
+    const hint = wasHidden ? ' · keep this tab open in front: in the background it runs much slower' : '';
+    status(`${msg} (${Math.round(f * 100)}%${left})${hint}`);
   }
+  document.addEventListener('visibilitychange', () => { if (document.hidden && phase && phase.f < 0.995) wasHidden = true; });
+
+  // keep the screen (and the computer) awake while a long book is being read
+  let wakeLock = null;
+  async function stayAwake(on) {
+    try {
+      if (on && !wakeLock && navigator.wakeLock && !document.hidden) {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      } else if (!on && wakeLock) { await wakeLock.release(); wakeLock = null; }
+    } catch (_) { /* not allowed (battery saver, iframe): carry on */ }
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && phase && phase.f < 0.995) stayAwake(true); });
 
   function status(msg) {
     $('status').hidden = !msg;
@@ -385,6 +406,13 @@
 
   // Reads the PDF (and runs OCR where needed). Returns false if a newer run replaced this one.
   async function extract() {
+    wasHidden = false;
+    phase = null;
+    stayAwake(true);
+    try { return await extractRun_(); } finally { stayAwake(false); }
+  }
+
+  async function extractRun_() {
     const run = ++extractRun;
     if (source === 'epub') {
       const onProgress = (f, msg) => { if (run === extractRun) progressStatus(f, msg); };
