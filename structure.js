@@ -17,6 +17,9 @@
   const median = (a) => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
   const norm = (s) => s.toLowerCase().replace(/[\d\s.,;:!?'"“”‘’()[\]\-–—_]+/g, '');
   const SENTENCE_END = /[.!?:;"”’»)\]…。！？]$/;
+  // a title: real words, no quotation marks (dialogue), no sentence punctuation inside or at the end
+  const looksLikeTitle = (t) => (t.match(/\p{L}/gu) || []).length >= 2 && !/["“”„״«»]/.test(t) && !/^[\s\-–—'.,;:!?*()[\]/|]/.test(t) &&
+    !/[.,;!?][\s'"”]/.test(t) && !/[.,;:!?]['"”]?$/.test(t) && !/[/|\]\[*=+<>₪]/.test(t) && t.split(/\s+/).length <= 12;
   const BULLET = /^([•●○◦▪▫■□‣⁃∙·*–—-]\s|\(?\d{1,3}[.)]\s|\(?[a-z][.)]\s|[ivx]{1,4}[.)]\s)/i;
   const CHAPTER_WORD = /^(פרק|חלק|ספר|שער|הקדמה|אחרית דבר|מבוא|chapter|part|book|prologue|epilogue|introduction|kapitel|teil|chapitre|partie|cap[ií]tulo|parte|capitolo|hoofdstuk|rozdzia[lł]|глава|часть|الفصل|الباب|فصل)(?=[\s:.\-–—]|$)/iu; // (\b only knows Latin letters)
   const PAGE_NUMBER = /^[\s\-–—|[\]()]*(page\s*)?([\divxlc]{1,6}|\d+\s*(of|\/)\s*\d+)[\s\-–—|[\]()]*$/i;
@@ -182,6 +185,9 @@
       let level = pr.outlineLevel || 0;
       if (!level && o.detectHeadings && text.length < 220) {
         level = sizeLevel(first.size);
+        // OCR'd photos vary in size from line to line: a bigger OCR'd line is a heading only if it also looks like
+        // a title (centred, short, no dialogue or sentence punctuation)
+        if (level && first.ocr && (!looksLikeTitle(text) || (first.size < bodySize * 1.5 && !CHAPTER_WORD.test(text) && !(pr.lines.every(isCentered) && pr.apart)))) level = 0;
         // a long line that ends like a sentence is text, however big OCR measured it
         if (level && text.length > 40 && /[.,;:]["”״']?$/.test(text)) level = 0;
         // OCR sizes vary ~15% from line to line: an OCR'd line only a little bigger than the text is a heading
@@ -194,13 +200,13 @@
         }
         // the title line right after a chapter heading ("פרק 3", a picture, then "ההזמנה")
         if (!level && first.ocr && pr.lines.length === 1 && text.length < 50 && pr.standalone && pr.lines.every(isCentered) &&
-            !/[.,;:!?]["”״']?$/.test(text)) {
+            looksLikeTitle(text)) {
           const prev = [...blocks].reverse().find((b) => b.type !== 'img');
           if (prev && prev.type === 'h' && prev.page >= pr.page - 1 && CHAPTER_WORD.test(prev.text)) level = prev.level;
         }
         // a short OCR'd line with space above and below, a little bigger than the text, not ending like a sentence
         if (!level && first.ocr && pr.lines.length === 1 && text.length < 70 && pr.apart && first.size >= bodySize * 1.08 &&
-            !/[.,;:!?]["”״']?$/.test(text)) {
+            looksLikeTitle(text)) {
           level = Math.min(4, Math.max(2, outlineDepth + headingSizes.length + 1));
         }
         // a short, all-bold line standing on its own, at body size or bigger
@@ -208,6 +214,11 @@
             runs.every((r) => r.b || !r.text.trim()) && !/[.,;]$/.test(text) && pr.standalone) {
           level = Math.min(4, Math.max(2, outlineDepth + headingSizes.length + 1));
         }
+      }
+      // OCR: a heading never interrupts a sentence that the text before it has not finished
+      if (level && first.ocr && !pr.outlineLevel && !CHAPTER_WORD.test(text) && first.size < bodySize * 1.5) {
+        const prev = [...blocks].reverse().find((b) => b.type !== 'img');
+        if (prev && prev.type === 'p' && prev.page >= pr.page - 1 && !SENTENCE_END.test(prev.text.trim()) && !/[-–—]$/.test(prev.text.trim())) level = 0;
       }
       const centered = pr.lines.length <= 3 && pr.lines.every(isCentered);
       if (level) return { type: 'h', level, runs: runs.map((r) => Object.assign(r, { b: false })), text, rtl, centered, size: first.size, fromOutline: !!pr.outlineLevel, page: pr.page };
@@ -302,6 +313,8 @@
     }
 
     const book = splitChapters(merged, doc, o);
+    // no title in the file: a scanned book usually prints it as the running header of every other page
+    if (!doc.title && drop.diag && drop.diag.runningTitle) book.title = drop.diag.runningTitle;
     book.headerDiag = drop.diag || null; // what the header/footer detector saw (diagnostic report)
     return book;
   }
@@ -393,26 +406,44 @@
           if (shared < Math.min(cp.size, x.pairs.size) * 0.4) return false;
           return similarity(x.key, c.key) >= 0.75;
         });
-        if (!cl) { cl = { zone: c.zone, key: c.key, pairs: cp, pages: new Set(), sample: c.l.text }; clusters.push(cl); }
+        if (!cl) { cl = { zone: c.zone, key: c.key, pairs: cp, pages: new Set(), sample: c.l.text, variants: new Map() }; clusters.push(cl); }
         exact.set(`${c.zone}|${c.key}`, cl);
       }
       cl.pages.add(c.pi);
+      cl.variants.set(c.key, (cl.variants.get(c.key) || 0) + 1);
       c.cluster = cl;
     }
     const many = Math.max(3, pages.length * 0.25);
+    // "Title / 47": a scanned book's header with a slash between the title and the page number. When OCR
+    // misreads the number and garbles the title, it matches nothing else, but the slash gives it away.
+    const slashy = (c) => c.short && c.l.text.length < 50 && /\S\s*[/|]\s*\S|^\s*[/|]|[/|]\s*$/.test(c.l.text);
+    const slashHeaders = cands.filter((c) => c.zone === 'top' && slashy(c)).length >= Math.max(3, pages.length * 0.05);
+    // "פרק 3", "Chapter 4": a chapter opening, not a running header, however often the word repeats
+    const chapterOpening = (c) => CHAPTER_WORD.test(c.l.text.trim()) && c.l.text.trim().split(/\s+/).length <= 3 && !/[/|]/.test(c.l.text);
     for (const c of cands) {
       const reps = c.cluster ? c.cluster.pages.size : 0;
       let reason = null;
       if (PAGE_NUMBER.test(c.l.text)) reason = 'page number';
       else if (numbered !== null && c.short && c.nums.some((n) => n - (c.pi + 1) === numbered)) reason = 'carries the page number';
       else if (numbered !== null && c.short && c.small && c.apart && c.nums.length > 0 && !CHAPTER_WORD.test(c.l.text.trim())) reason = 'short line with a (misread) page number';
-      else if (pages.length >= 3 && reps >= many) reason = `repeats on ${reps} pages`;
-      else if (reps >= 3 && c.short && c.apart) reason = `repeats on ${reps} pages, apart from the text`;
+      else if (pages.length >= 3 && reps >= many && !chapterOpening(c)) reason = `repeats on ${reps} pages`;
+      else if (reps >= 3 && c.short && c.apart && !chapterOpening(c)) reason = `repeats on ${reps} pages, apart from the text`;
+      else if (slashHeaders && c.zone === 'top' && slashy(c)) reason = 'title / page number at the top of the page';
       if (reason) { drop.add(c.l); why.set(c.l, reason); }
       c.reason = reason;
       c.reps = reps;
     }
+    // the book's title: the top header found on the most pages (its most common spelling), without the number
+    let runningTitle = '';
+    const topCl = clusters.filter((x) => x.zone === 'top' && x.pages.size >= Math.max(3, pages.length * 0.1)).sort((a, b) => b.pages.size - a.pages.size)[0];
+    if (topCl) {
+      const key = [...topCl.variants.entries()].sort((a, b) => b[1] - a[1])[0][0];
+      const c = cands.find((x) => x.cluster === topCl && x.key === key);
+      runningTitle = c ? c.l.text.replace(/[^\p{L}\p{M}\s'׳\-־:,]+/gu, ' ').replace(/\s+/g, ' ').replace(/^[^\p{L}]+|[^\p{L}'׳]+$/gu, '').trim() : '';
+      if (runningTitle.length < 3 || !/\p{L}{2}/u.test(runningTitle)) runningTitle = '';
+    }
     drop.diag = {
+      runningTitle,
       numbered, numberedVotes: best ? best[1] : 0, bodySize,
       clusters: clusters.filter((x) => x.pages.size >= 2).sort((a, b) => b.pages.size - a.pages.size).slice(0, 12)
         .map((x) => ({ zone: x.zone, pages: x.pages.size, sample: x.sample })),
@@ -594,9 +625,10 @@
         changed = true;
         continue;
       }
-      m = t.match(/^(י{1,2})([\u05D0-\u05EA]{2,})([^\u05D0-\u05EA]*)$/);
-      if (m && f(m[1] + m[2]) <= 1 && f(m[2]) >= 5 && f(m[2]) >= 5 * f(m[1] + m[2])) {
-        tokens[i] = `"${m[2]}${m[3]}`;
+      // an opening quote mark read as one or two yods ("יידובי?", "יילמה")
+      m = t.replace(NIQQUD, '').match(/^(י{1,2})([\u05D0-\u05EA]{2,})([^\u05D0-\u05EA]*)$/);
+      if (m && f(m[1] + m[2]) <= 1 && ((m[1].length === 2 && f(m[2]) >= 2 && m[2].length >= 3) || (f(m[2]) >= 5 && f(m[2]) >= 5 * f(m[1] + m[2])))) {
+        tokens[i] = t.replace(new RegExp(`^(?:י[\u0591-\u05C7]*){${m[1].length}}`), '"');
         changed = true;
         continue;
       }
