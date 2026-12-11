@@ -232,6 +232,12 @@
           level = Math.min(4, Math.max(2, outlineDepth + headingSizes.length + 1));
         }
       }
+      // a chapter's title line ("פרק 5", a picture, "סוכריות...") is one heading with its number, whatever size
+      // OCR measured: give it the level of the "פרק" line, as the other chapters' titles get
+      if (level && first.ocr && pr.lines.length === 1 && text.length < 50 && !CHAPTER_WORD.test(text) && looksLikeTitle(text)) {
+        const prev = [...blocks].reverse().find((b) => b.type !== 'img');
+        if (prev && prev.type === 'h' && prev.page >= pr.page - 1 && CHAPTER_WORD.test(prev.text) && prev.level < level) level = prev.level;
+      }
       // OCR: a heading never interrupts a sentence that the text before it has not finished
       if (level && first.ocr && !pr.outlineLevel && !CHAPTER_WORD.test(text) && first.size < bodySize * 1.5) {
         const prev = [...blocks].reverse().find((b) => b.type !== 'img');
@@ -295,7 +301,9 @@
           const prevShort = room > bodySize * 2.5 && (room > wordWidth || room > (ga.colEnd - ga.colStart) * 0.4);
           const centered = isCentered(l);
           // OCR can misjudge one line's size; a full line followed at the usual spacing is still the same paragraph
-          const realSizeChange = sizeChange && (!(l.ocr && a.ocr) || prevShort || gap > lineGap * 1.2 || (l.text.length < 40 && !SENTENCE_END.test(l.text)) || a.text.length < 40);
+          // and a sentence that runs on past the line end (no full stop, no short line) goes on in the same paragraph
+          const realSizeChange = sizeChange && (!(l.ocr && a.ocr) || ((prevShort || gap > lineGap * 1.2 || (l.text.length < 40 && !SENTENCE_END.test(l.text)) || a.text.length < 40) &&
+            (prevShort || a.text.length < 40 || SENTENCE_END.test(a.text) || /[\-–—]$/.test(a.text))));
           brk = realSizeChange || styleChange || (bigGap && !wentUp) ||
             // a list item; a line that only starts with a dash after a full line goes on with the sentence
             (BULLET.test(l.text) && !(/^[–—-]\s/.test(l.text) && !prevShort && !SENTENCE_END.test(a.text))) ||
@@ -329,6 +337,7 @@
       } else merged.push(b);
     }
 
+    fixChapterHeadings(merged);
     const book = splitChapters(merged, doc, o);
     // no title in the file: a scanned book usually prints it as the running header of every other page
     if (!doc.title && drop.diag && drop.diag.runningTitle) book.title = drop.diag.runningTitle;
@@ -625,6 +634,61 @@
   //    letter after the mark and is left alone)
   //  - an opening quote mark read as י or יי: יילא -> "לא
   //  - a question mark read as 3, 7 or ז standing after a word: אתה 3" -> אתה?"
+  // Chapter headings of a scanned book, after the blocks are built:
+  //  - "פרק 2" and "פרק 21" are the same kind of heading even when OCR measured their sizes differently: every
+  //    chapter heading gets the level most of them have, and so does the title line right after it;
+  //  - a chapter number OCR could not read ("פרק %", "פרק 0ו", "פרק [") is worked out from the numbers around it.
+  function fixChapterHeadings(blocks) {
+    const chapterHead = (b) => b.type === 'h' && !b.fromOutline && CHAPTER_WORD.test(b.text.trim()) && b.text.trim().split(/\s+/).length <= 3;
+    // ("חלק" and "פרק" are different levels: each word is handled on its own)
+    const words = new Map();
+    blocks.forEach((b, i) => { if (chapterHead(b)) { const w = b.text.trim().split(/\s+/)[0].toLowerCase(); if (!words.has(w)) words.set(w, []); words.get(w).push([b, i]); } });
+    for (const heads of words.values()) if (heads.length >= 3) fixChapterSeries(blocks, heads, chapterHead);
+  }
+
+  function fixChapterSeries(blocks, heads, chapterHead) {
+    const levels = new Map();
+    for (const [b] of heads) levels.set(b.level, (levels.get(b.level) || 0) + 1);
+    const level = [...levels].sort((x, y) => y[1] - x[1] || x[0] - y[0])[0][0];
+    for (const [b, i] of heads) {
+      const old = b.level;
+      b.level = level;
+      // its title: the next heading (past a picture) on the same or the next page, at the old level or smaller
+      let j = i + 1;
+      while (j < blocks.length && blocks[j].type === 'img') j++;
+      const t = blocks[j];
+      if (t && t.type === 'h' && !t.fromOutline && !chapterHead(t) && t.page <= b.page + 1 && t.level >= Math.min(old, level) && t.text.length < 60) t.level = level;
+    }
+    // chapter numbers: the numbers that rise in order are trusted (the longest rising run); a number that breaks
+    // the order or cannot be read is filled in when the trusted numbers on both sides leave no doubt
+    const tok = heads.map(([b]) => { const m = b.text.trim().match(/^\S+(?:\s+\S+)?\s+(\S{1,3})$/); return m ? m[1] : null; });
+    const val = tok.map((t) => (t && /^\d{1,3}$/.test(t) ? +t : null));
+    if (val.filter((v) => v !== null).length < Math.max(2, heads.length * 0.6)) return; // numbered in words or letters
+    const n = val.length;
+    const len = new Array(n).fill(0);
+    const from = new Array(n).fill(-1);
+    for (let i = 0; i < n; i++) {
+      if (val[i] === null) continue;
+      len[i] = 1;
+      for (let k = 0; k < i; k++) if (val[k] !== null && val[k] < val[i] && val[i] - val[k] >= i - k && len[k] + 1 > len[i]) { len[i] = len[k] + 1; from[i] = k; }
+    }
+    const trusted = new Array(n).fill(false);
+    for (let i = len.indexOf(Math.max(...len)); i >= 0; i = from[i]) trusted[i] = true;
+    for (let i = 0; i < n; i++) {
+      if (trusted[i] || !tok[i] || /\p{L}{3}/u.test(tok[i])) continue;
+      let p = i - 1;
+      while (p >= 0 && !trusted[p]) p--;
+      let q = i + 1;
+      while (q < n && !trusted[q]) q++;
+      let num = null;
+      if (p >= 0 && q < n) { if (val[q] - val[p] === q - p) num = val[p] + (i - p); } else if (p >= 0) num = val[p] + (i - p); else if (q < n && val[q] - (q - i) >= 1) num = val[q] - (q - i);
+      if (num === null) continue;
+      const [b] = heads[i];
+      b.text = b.text.trim().replace(/\S{1,3}$/, String(num));
+      b.runs = [{ text: b.text }];
+    }
+  }
+
   function repairPunctuation(tokens, freq, keyOf) {
     const f = (w) => freq.get(keyOf(w)) || 0;
     let changed = false;
@@ -639,6 +703,8 @@
         changed = true;
         continue;
       }
+      // a closing quote mark with a stray tick before it (האלה.'"): no single quote opened in the word
+      if (/^[^']*[\u05D0-\u05EA][\u0591-\u05C7]*[.,!?]'["״”]$/.test(tokens[i])) { tokens[i] = tokens[i].replace(/'(?=["״”]$)/, ''); changed = true; }
       // an ellipsis and its quote mark read as "..,\"\"", an opening quote doubled (\"\"פרנק), a bar before the punctuation (הערב|!)
       q = tokens[i].match(/^(.*[\u05D0-\u05EA][\u0591-\u05C7]*)([.,]{3,})(["״”]{1,2})$/);
       if (q && (q[2].match(/\./g) || []).length >= 2 && (q[2] !== '...' || q[3].length > 1)) { tokens[i] = `${q[1]}..."`; changed = true; }
