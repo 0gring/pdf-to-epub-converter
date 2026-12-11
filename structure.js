@@ -640,10 +640,63 @@
   //  - a chapter number OCR could not read ("פרק %", "פרק 0ו", "פרק [") is worked out from the numbers around it.
   function fixChapterHeadings(blocks) {
     const chapterHead = (b) => b.type === 'h' && !b.fromOutline && CHAPTER_WORD.test(b.text.trim()) && b.text.trim().split(/\s+/).length <= 3;
+    // A chapter opening of a scanned book is "פרק 21", the chapter's picture, then the title. OCR may misjudge
+    // the size of either line, so they come out as plain text: next to the picture they are still headings.
+    // When the "פרק" line was lost altogether, the title alone (a short centred line between the picture and
+    // the text) is marked, and the chapter line is put back below if the numbers around it leave no doubt.
+    const toHeading = (b) => { b.type = 'h'; b.level = 99; b.runs = b.runs.map((r) => Object.assign({}, r, { b: false })); };
+    const numLine = (x, pg) => x && x.type === 'p' && x.ocr && x.page === pg && CHAPTER_WORD.test(x.text.trim()) && /^\S+\s+\S{1,3}$/.test(x.text.trim()) && !/\p{L}{3}$/u.test(x.text.trim());
+    const titleLine = (x, pg) => x && x.type === 'p' && x.ocr && x.page === pg && x.text.trim().length < 50 && looksLikeTitle(x.text.trim());
+    for (let i = 0; i < blocks.length; i++) {
+      const im = blocks[i];
+      if (im.type !== 'img' || im.fullPage) continue;
+      const prev = blocks[i - 1];
+      const next = blocks[i + 1];
+      const after = blocks[i + 2];
+      const hasNum = numLine(prev, im.page) || (prev && chapterHead(prev) && prev.page === im.page);
+      if (numLine(prev, im.page)) toHeading(prev);
+      if (titleLine(next, im.page) && (hasNum || (next.centered && after && after.type === 'p' && after.page === im.page))) {
+        toHeading(next);
+        if (!hasNum) next.orphanTitle = true;
+      }
+    }
+    const top = blocks.filter((b) => chapterHead(b) && b.level !== 99).map((b) => b.level);
+    const lvl = top.length ? top.sort((a, b) => top.filter((x) => x === b).length - top.filter((x) => x === a).length)[0] : 1;
+    for (const b of blocks) if (b.type === 'h' && b.level === 99) b.level = lvl;
     // ("חלק" and "פרק" are different levels: each word is handled on its own)
     const words = new Map();
     blocks.forEach((b, i) => { if (chapterHead(b)) { const w = b.text.trim().split(/\s+/)[0].toLowerCase(); if (!words.has(w)) words.set(w, []); words.get(w).push([b, i]); } });
     for (const heads of words.values()) if (heads.length >= 3) fixChapterSeries(blocks, heads, chapterHead);
+    // put back a lost "פרק" line before an orphan title when the chapters around it are numbered without a gap
+    const series = [...words.entries()].sort((a, b) => b[1].length - a[1].length)[0];
+    if (!series || series[1].length < 3) return;
+    const word = series[1][0][0].text.trim().split(/\s+/)[0];
+    const numOf = (b) => { const m = chapterHead(b) && b.text.trim().split(/\s+/)[0] === word && b.text.trim().match(/\s(\d{1,3})$/); return m ? +m[1] : null; };
+    const marks = [];
+    let last = null;
+    let pending = [];
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      const n = numOf(b);
+      if (n !== null) {
+        if (last !== null && pending.length && n - last - 1 === pending.length) pending.forEach((at, k) => marks.push([at, last + 1 + k]));
+        last = n;
+        pending = [];
+      } else if (b.orphanTitle) {
+        pending.push(blocks[i - 1] && blocks[i - 1].type === 'img' ? i - 1 : i);
+      }
+    }
+    const level = (blocks.find((b) => numOf(b) !== null) || {}).level || 1;
+    for (const [at, n] of marks.reverse()) {
+      const text = `${word} ${n}`;
+      blocks.splice(at, 0, { type: 'h', level, runs: [{ text }], text, rtl: true, page: blocks[at].page, restored: true });
+    }
+    for (const b of blocks) delete b.orphanTitle;
+    if (marks.length) { // the numbers around an unreadable one may only now leave no doubt
+      const heads = [];
+      blocks.forEach((b, i) => { if (chapterHead(b) && b.text.trim().split(/\s+/)[0] === word) heads.push([b, i]); });
+      fixChapterSeries(blocks, heads, chapterHead);
+    }
   }
 
   function fixChapterSeries(blocks, heads, chapterHead) {
