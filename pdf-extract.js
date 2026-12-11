@@ -376,14 +376,14 @@
       if (rowInk[y] > 0.02) {
         const b = bands[bands.length - 1];
         // a thin gap inside a short band (between a letter's parts) does not end it; a gap between two lines does
-        if (b && (y - b.y1 <= 1 || (y - b.y1 <= 2 && (y - b.y0) * f < lineH * 0.9))) b.y1 = y; else bands.push({ y0: y, y1: y });
+        if (b && (y - b.y1 <= 1 || ((y - b.y1) * f <= Math.max(2 * f, lineH * 0.18) && (y - b.y0) * f < lineH * 0.9))) b.y1 = y; else bands.push({ y0: y, y1: y });
       }
     }
     let redone = 0;
     for (const b of bands) {
       const y0 = b.y0 * f;
       const y1 = (b.y1 + 1) * f;
-      if (y1 - y0 < lineH * 0.45 || y1 - y0 > lineH * 2.6 || redone >= 12) continue;
+      if (y1 - y0 < lineH * 0.3 || y1 - y0 > lineH * 2.6 || redone >= 12) continue;
       // inked width of the band vs width covered by recognised words that sit in it
       let inked = 0;
       let covered = 0;
@@ -395,21 +395,30 @@
         return !((conf < 45 && !/\p{L}{2}/u.test(text)) || conf < 25);
       });
       const spans = kept.flatMap((l) => l.words.map((w) => [w.x0, w.x1]));
+      let ix0 = Infinity;
+      let ix1 = -Infinity;
       for (let x = cx0; x < cx1; x++) {
         let ink = false;
         for (let y = b.y0; y <= b.y1 && !ink; y++) if (lum(x, y) < inkBelow) ink = true;
         if (!ink) continue;
         inked++;
+        ix0 = Math.min(ix0, x * f);
+        ix1 = Math.max(ix1, (x + 1) * f);
         const X = x * f + f / 2;
         if (spans.some(([a, c]) => X >= a - lineH * 0.5 && X <= c + lineH * 0.5)) covered++;
       }
       if (inked < (cx1 - cx0) * 0.04 || covered >= inked * 0.8) continue;
       redone++;
+      // the crop is at least a line high (a word without tall letters makes a thin band) and, around a short
+      // line, only as wide as its ink: Tesseract reads one word better without a page width of blank paper
       const pad = Math.round(lineH * 0.3);
-      const rx = Math.max(0, bx0 - pad);
-      const ry = Math.max(0, y0 - pad);
-      const rw = Math.min(canvas.width, bx1 + pad) - rx;
-      const rh = Math.min(canvas.height, y1 + pad) - ry;
+      const half = Math.max(y1 - y0, lineH) / 2 + pad;
+      const midY = (y0 + y1) / 2;
+      const short = ix1 - ix0 < (bx1 - bx0) * 0.5;
+      const rx = Math.max(0, Math.round((short ? ix0 - lineH : bx0) - pad));
+      const ry = Math.max(0, Math.round(midY - half));
+      const rw = Math.min(canvas.width, Math.round((short ? ix1 + lineH : bx1) + pad)) - rx;
+      const rh = Math.min(canvas.height, Math.round(midY + half)) - ry;
       const crop = document.createElement('canvas');
       crop.width = rw;
       crop.height = rh;
@@ -439,11 +448,21 @@
       const letters = (ws) => ws.reduce((n, w) => n + (w.text.match(/\p{L}/gu) || []).length, 0);
       const meanConf = got.length ? got.reduce((n, w) => n + w.conf, 0) / got.length : 0;
       const old = kept.flatMap((l) => l.words);
-      if (meanConf < (old.length ? 60 : 50) || letters(got) < Math.max(3, letters(old) * 1.15)) continue;
+      // A short line in the regular rhythm of the text (a paragraph's last word or two, with text lines above
+      // and below at line spacing) is text even when Tesseract is unsure of it: losing a paragraph's last word
+      // is worse than a misread letter, which the later word checks can still fix.
+      const mid = (y0 + y1) / 2;
+      const pitch = (l) => Math.abs((l.y0 + l.y1) / 2 - mid) / lineH;
+      const textLike = got.length <= 4 && got.every((w) => /^[\p{L}\p{M}"'״׳”.,!?:;()\-–־]+$/u.test(w.text)) &&
+        letters(got) >= 3 && letters(got) >= got.reduce((n, w) => n + w.text.replace(/\p{M}/gu, '').length, 0) * 0.55;
+      const inRhythm = !old.length && textLike && y1 - y0 < lineH * 1.4 &&
+        raw.some((l) => l.y1 < mid && pitch(l) > 0.8 && pitch(l) < 2) && raw.every((l) => l.y1 < y0 || l.y0 > y1 || inBand.includes(l));
+      if ((meanConf < (old.length ? 60 : 50) && !inRhythm) || letters(got) < Math.max(3, letters(old) * 1.15)) continue;
       // the new reading is clearly fuller: it takes the place of whatever was recognised in this band (keeping the
       // reading order, which follows columns), or goes before the first line below it
       const gy0 = Math.min(...got.map((w) => w.y0));
       const gy1 = Math.max(...got.map((w) => w.y1));
+      if (inRhythm && meanConf < 50) for (const w of got) w.inRhythm = true; // (kept below despite the low confidence)
       const line = { words: got, rowH: lineH, base: gy1 - (gy1 - gy0) * 0.2, y0: gy0, y1: gy1, refilled: true };
       let at = inBand.length ? raw.indexOf(inBand[0]) : raw.findIndex((l) => l.y0 > gy0);
       for (const l of inBand) raw.splice(raw.indexOf(l), 1);
@@ -600,7 +619,7 @@
         const text = seg.words.map((w) => w.text).join(' ').replace(/\s+/g, ' ');
         const conf = seg.words.reduce((sum, w) => sum + w.conf * w.text.length, 0) / Math.max(1, text.length);
         // specks and smudges come back as low-confidence lines without real words
-        if ((conf < 45 && !/\p{L}{2}/u.test(text)) || conf < 25) continue;
+        if (((conf < 45 && !/\p{L}{2}/u.test(text)) || conf < 25) && !seg.words.every((w) => w.inRhythm)) continue;
         confSum += conf * text.length;
         confChars += text.length;
         const left = Math.min(...seg.words.map((w) => w.x0));
