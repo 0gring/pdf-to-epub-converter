@@ -512,6 +512,165 @@
     return slopes[Math.floor(slopes.length / 2)];
   }
 
+  // A photographed page bends towards the spine: its lines curve, so no single angle makes them straight and
+  // Tesseract breaks them into pieces (and loses some). Measure the curve and flatten the page before reading it:
+  //  - the text area is cut into 16 vertical strips; in each band of ~5 lines, a strip's ink-per-row profile is
+  //    matched against its neighbour's to find how far its lines sit higher or lower;
+  //  - chaining those shifts out from the middle gives, for every band and strip, how far the lines are bent;
+  //  - every pixel column is moved up or down by that amount (interpolated smoothly between bands and strips).
+  // The page is changed only when the lines come out clearly sharper (more ink on the lines, less between them)
+  // than before, so a straight page, a picture or a layout the measure misreads is left as it is.
+  function flattenCanvas(src) {
+    const f = 4;
+    const W = Math.ceil(src.width / f);
+    const H = Math.ceil(src.height / f);
+    const small = document.createElement('canvas');
+    small.width = W;
+    small.height = H;
+    const sctx = small.getContext('2d');
+    sctx.drawImage(src, 0, 0, W, H);
+    const px = sctx.getImageData(0, 0, W, H).data;
+    small.width = small.height = 0;
+    const lumAll = new Float32Array(W * H);
+    for (let i = 0; i < W * H; i++) lumAll[i] = (px[i * 4] * 299 + px[i * 4 + 1] * 587 + px[i * 4 + 2] * 114) / 1000;
+    const sample = [];
+    for (let i = 0; i < lumAll.length; i += 53) sample.push(lumAll[i]);
+    sample.sort((a, b) => a - b);
+    const thr = (sample[Math.floor(sample.length * 0.9)] || 255) - 70;
+    const ink = new Uint8Array(W * H);
+    for (let i = 0; i < W * H; i++) ink[i] = lumAll[i] < thr ? 1 : 0;
+    const colInk = new Float32Array(W);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) colInk[x] += ink[y * W + x];
+    let x0 = 0;
+    let x1 = W - 1;
+    while (x0 < W && colInk[x0] < H * 0.02) x0++;
+    while (x1 > x0 && colInk[x1] < H * 0.02) x1--;
+    if (x1 - x0 < W * 0.3) return null;
+    const NS = 16;
+    const edges = [];
+    for (let i = 0; i <= NS; i++) edges.push(Math.round(x0 + ((x1 - x0) * i) / NS));
+    const profOf = (inkArr) => {
+      const prof = [];
+      for (let s = 0; s < NS; s++) {
+        const p = new Float32Array(H);
+        for (let y = 0; y < H; y++) { let n = 0; for (let x = edges[s]; x < edges[s + 1]; x++) n += inkArr[y * W + x]; p[y] = n; }
+        prof.push(p);
+      }
+      return prof;
+    };
+    const prof = profOf(ink);
+    const rows = new Float32Array(H);
+    for (let s = 0; s < NS; s++) for (let y = 0; y < H; y++) rows[y] += prof[s][y];
+    // the line pitch: the first strong peak of the rows' autocorrelation
+    const mean = rows.reduce((a, b) => a + b, 0) / H;
+    const ac = (lag) => { let n = 0; for (let y = 0; y + lag < H; y++) n += (rows[y] - mean) * (rows[y + lag] - mean); return n; };
+    const ac0 = ac(0);
+    let pitch = 0;
+    let best = 0;
+    for (let lag = Math.max(4, Math.round(H / 150)); lag <= Math.round(H / 15); lag++) { const v = ac(lag); if (v > best) { best = v; pitch = lag; } }
+    if (!pitch || !(best > ac0 * 0.15)) return null;
+    const Z = pitch * 5;
+    const step = Math.max(1, Math.floor(Z / 2));
+    const maxd = Math.max(1, Math.round(pitch * 0.35));
+    const zones = [];
+    for (let zy = 0; zy + Z <= H; zy += step) {
+      const ok = prof.map((p) => { let n = 0; for (let y = zy; y < zy + Z; y++) n += p[y]; return n > Z * 0.5; });
+      const off = new Float32Array(NS);
+      if (ok.filter(Boolean).length >= NS * 0.6) {
+        let c = 0;
+        for (let t = 0; t < NS; t++) if (ok[t] && (!ok[c] || Math.abs(t - NS / 2) < Math.abs(c - NS / 2))) c = t;
+        for (const dir of [1, -1]) {
+          let s = c;
+          for (let t = c + dir; t >= 0 && t < NS; t += dir) {
+            let shift = 0;
+            if (ok[t] && ok[s]) {
+              const a = prof[s];
+              const b = prof[t];
+              let ma = 0; let mb = 0;
+              for (let y = zy; y < zy + Z; y++) { ma += a[y]; mb += b[y]; }
+              ma /= Z; mb /= Z;
+              let bestScore = -Infinity;
+              for (let d = -maxd; d <= maxd; d++) {
+                let sc = 0;
+                for (let y = zy; y < zy + Z; y++) { const yy = y + d; if (yy >= 0 && yy < H) sc += (a[y] - ma) * (b[yy] - mb); }
+                if (sc > bestScore) { bestScore = sc; shift = d; }
+              }
+            }
+            off[t] = off[s] + shift;
+            if (ok[t]) s = t; else off[t] = off[s];
+          }
+        }
+        // a bend is smooth: a zig-zag means the match jumped to the wrong line, and the band is left alone
+        for (let t = 1; t < NS - 1; t++) if (Math.abs(off[t + 1] - 2 * off[t] + off[t - 1]) > pitch * 0.3) { off.fill(0); break; }
+      }
+      zones.push({ c: zy + Z / 2, off });
+    }
+    if (zones.length < 2) return null;
+    const range = Math.max(...zones.map((z) => Math.max(...z.off) - Math.min(...z.off)));
+    if (range < pitch * 0.25) return null; // straight enough (a plain tilt is turned straight later)
+    const sc = [];
+    for (let s = 0; s < NS; s++) sc.push((edges[s] + edges[s + 1]) / 2);
+    // offset (in small-image rows) at small-image point (qx, qy), bilinear between band and strip centres
+    const zoneAt = (qy) => { let k = 0; while (k < zones.length - 2 && zones[k + 1].c < qy) k++; const t = Math.min(1, Math.max(0, (qy - zones[k].c) / (zones[k + 1].c - zones[k].c))); return [k, t]; };
+    const stripAt = (qx) => { let k = 0; while (k < NS - 2 && sc[k + 1] < qx) k++; const t = Math.min(1, Math.max(0, (qx - sc[k]) / (sc[k + 1] - sc[k]))); return [k, t]; };
+    const offAt = (zk, zt, sk, st) => {
+      const a = zones[zk].off;
+      const b = zones[zk + 1].off;
+      return (a[sk] * (1 - st) + a[sk + 1] * st) * (1 - zt) + (b[sk] * (1 - st) + b[sk + 1] * st) * zt;
+    };
+    // check on the small image first: are the lines sharper once flattened?
+    const sharp = (inkArr) => {
+      const r = new Float32Array(H);
+      for (let y = 0; y < H; y++) for (let x = x0; x <= x1; x++) r[y] += inkArr[y * W + x];
+      let v = 0;
+      for (const z of zones) {
+        const y0 = Math.max(0, Math.round(z.c - Z / 2));
+        const y1 = Math.min(H, Math.round(z.c + Z / 2));
+        let m = 0;
+        for (let y = y0; y < y1; y++) m += r[y];
+        m /= Math.max(1, y1 - y0);
+        for (let y = y0; y < y1; y++) v += (r[y] - m) * (r[y] - m);
+      }
+      return v;
+    };
+    const stripOf = new Array(W);
+    for (let x = 0; x < W; x++) stripOf[x] = stripAt(x);
+    const flatInk = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      const [zk, zt] = zoneAt(y);
+      for (let x = 0; x < W; x++) {
+        const [sk, st] = stripOf[x];
+        const yy = Math.round(y + offAt(zk, zt, sk, st));
+        if (yy >= 0 && yy < H) flatInk[y * W + x] = ink[yy * W + x];
+      }
+    }
+    if (!(sharp(flatInk) > sharp(ink) * 1.05)) return null;
+    // flatten the full page
+    const sctxFull = src.getContext('2d');
+    const img = sctxFull.getImageData(0, 0, src.width, src.height);
+    const out = new ImageData(src.width, src.height);
+    const d = img.data;
+    const o = out.data;
+    const colStrip = new Array(src.width);
+    for (let X = 0; X < src.width; X++) colStrip[X] = stripAt(X / f);
+    for (let Y = 0; Y < src.height; Y++) {
+      const [zk, zt] = zoneAt(Y / f);
+      for (let X = 0; X < src.width; X++) {
+        const [sk, st] = colStrip[X];
+        let sy = Math.round(Y + offAt(zk, zt, sk, st) * f);
+        const di = (Y * src.width + X) * 4;
+        if (sy < 0 || sy >= src.height) { o[di] = o[di + 1] = o[di + 2] = o[di + 3] = 255; continue; }
+        const si = (sy * src.width + X) * 4;
+        o[di] = d[si]; o[di + 1] = d[si + 1]; o[di + 2] = d[si + 2]; o[di + 3] = 255;
+      }
+    }
+    const c = document.createElement('canvas');
+    c.width = src.width;
+    c.height = src.height;
+    c.getContext('2d').putImageData(out, 0, 0);
+    return c;
+  }
+
   function rotateCanvas(src, angle) {
     const c = document.createElement('canvas');
     c.width = src.width;
@@ -565,6 +724,12 @@
   // pictures in page units, in the same shape as text extracted from a PDF page.
   async function ocrCanvas(canvas, scale, o) {
     {
+      if (!o._flattened && !(o.ocr && o.ocr.flatten === false)) {
+        const flat = flattenCanvas(canvas);
+        if (flat) {
+          try { return await ocrCanvas(flat, scale, Object.assign({}, o, { _flattened: true })); } finally { flat.width = flat.height = 0; }
+        }
+      }
       const worker = await getOcrWorker(o);
       const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false, hocr: true });
       // A photo of a page is often tilted: lines then come apart into pieces in the wrong order. Measure the
