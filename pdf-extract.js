@@ -380,10 +380,11 @@
       }
     }
     let redone = 0;
+    let reread = 0;
     for (const b of bands) {
       const y0 = b.y0 * f;
       const y1 = (b.y1 + 1) * f;
-      if (y1 - y0 < lineH * 0.3 || y1 - y0 > lineH * 2.6 || redone >= 16) continue;
+      if (y1 - y0 < lineH * 0.3 || y1 - y0 > lineH * 2.6) continue;
       // inked width of the band vs width covered by recognised words that sit in it
       let inked = 0;
       let covered = 0;
@@ -414,7 +415,8 @@
         l.words.filter((w) => !/\p{L}{2}/u.test(w.text)).length >= Math.max(2, l.words.length * 0.3);
       const weak = kept.some((l) => l.words.length >= 2 && weakLine(l));
       if (inked < (cx1 - cx0) * 0.04 || (covered >= inked * 0.8 && !weak)) continue;
-      redone++;
+      // (each kind has its own budget: re-reading weak lines must not use up the turns of lines not read at all)
+      if (covered >= inked * 0.8 ? reread++ >= 12 : redone++ >= 12) continue;
       // the crop is at least a line high (a word without tall letters makes a thin band) and, around a short
       // line, only as wide as its ink: Tesseract reads one word better without a page width of blank paper
       const pad = Math.round(lineH * 0.3);
