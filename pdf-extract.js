@@ -680,6 +680,30 @@
     return c;
   }
 
+  // How well a page was read: its lines, the scraps among them (narrow and unsure: pieces of lines cut apart),
+  // and the letters of the words read with fair confidence.
+  function readingStats(data) {
+    const lines = [];
+    for (const block of (data && data.blocks) || []) {
+      for (const para of block.paragraphs || []) {
+        for (const line of para.lines || []) {
+          const words = (line.words || []).filter((w) => w.text && w.text.trim());
+          if (words.length) lines.push({ w: line.bbox.x1 - line.bbox.x0, words });
+        }
+      }
+    }
+    const widths = lines.map((l) => l.w).sort((a, b) => a - b);
+    const textW = widths[Math.floor(widths.length * 0.9)] || 0;
+    let frags = 0;
+    let good = 0;
+    for (const l of lines) {
+      const conf = l.words.reduce((n, w) => n + w.confidence, 0) / l.words.length;
+      if (l.w < textW * 0.3 && conf < 60) frags++;
+      for (const w of l.words) if (w.confidence >= 60) good += (w.text.match(/\p{L}/gu) || []).length;
+    }
+    return { lines: lines.length, frags, good };
+  }
+
   function rotateCanvas(src, angle) {
     const c = document.createElement('canvas');
     c.width = src.width;
@@ -740,7 +764,24 @@
         }
       }
       const worker = await getOcrWorker(o);
-      const { data } = await worker.recognize(canvas, {}, { blocks: true, text: false, hocr: true });
+      let { data } = await worker.recognize(canvas, {}, { blocks: true, text: false, hocr: true });
+      // Tesseract's layout analysis sometimes cuts a plain page of text into many narrow "columns" of scraps (it
+      // can flip on the smallest difference in the picture). Such a page is read again as one block of text, and
+      // the reading with more surely-read letters is kept.
+      if ((o.ocr.psm || 3) === 3) {
+        const st = readingStats(data);
+        if (st.lines >= 8 && st.frags >= Math.max(5, st.lines * 0.2)) {
+          let again = null;
+          try {
+            await worker.setParameters({ tessedit_pageseg_mode: '6' });
+            ({ data: again } = await worker.recognize(canvas, {}, { blocks: true, text: false, hocr: true }));
+          } finally {
+            await worker.setParameters({ tessedit_pageseg_mode: '3' });
+          }
+          const st2 = readingStats(again);
+          if (st2.good > st.good * 1.1) data = again;
+        }
+      }
       // A photo of a page is often tilted: lines then come apart into pieces in the wrong order. Measure the
       // tilt from the lines Tesseract found, turn the page straight and read it again.
       if (!o._straightened) {
