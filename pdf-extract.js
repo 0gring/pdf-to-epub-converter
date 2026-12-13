@@ -424,8 +424,10 @@
       const y0 = b.y0 * f;
       const y1 = (b.y1 + 1) * f;
       if (y1 - y0 < lineH * 0.3 || y1 - y0 > lineH * 2.6) continue;
+      if (b.y0 <= 0 || b.y1 >= H - 1) continue; // (ink touching the top or bottom of the scan: the page's edge)
       // inked width of the band vs width covered by recognised words that sit in it
       let inked = 0;
+      let inCol = 0; // (ink beyond the column alone is the page edge or a shadow, not a line)
       let covered = 0;
       const inBand = raw.filter((l) => Math.min(l.y1, y1) - Math.max(l.y0, y0) > Math.min(l.y1 - l.y0, y1 - y0) * 0.5);
       // lines read with very low confidence are thrown away later (see ocrCanvas): they do not cover the band
@@ -442,6 +444,7 @@
         for (let y = b.y0; y <= b.y1 && !ink; y++) if (lum(x, y) < inkBelow) ink = true;
         if (!ink) continue;
         inked++;
+        if (x >= cx0 && x < cx1) inCol++;
         ix0 = Math.min(ix0, x * f);
         ix1 = Math.max(ix1, (x + 1) * f);
         const X = x * f + f / 2;
@@ -453,7 +456,7 @@
       const weakLine = (l) => wordConf(l.words) < 50 || l.y1 - l.y0 > lineH * 1.6 ||
         l.words.filter((w) => !/\p{L}{2}/u.test(w.text)).length >= Math.max(2, l.words.length * 0.3);
       const weak = kept.some((l) => l.words.length >= 2 && weakLine(l));
-      if (inked < (cx1 - cx0) * 0.025 || (covered >= inked * 0.8 && !weak)) continue;
+      if (inked < (cx1 - cx0) * 0.025 || inCol < inked * 0.5 || (covered >= inked * 0.8 && !weak)) continue;
       // (each kind has its own budget: re-reading weak lines must not use up the turns of lines not read at all)
       if (covered >= inked * 0.8 ? reread++ >= 12 : redone++ >= 12) continue;
       // the crop is at least a line high (a word without tall letters makes a thin band) and, around a short
@@ -532,8 +535,10 @@
       const mid = (y0 + y1) / 2;
       const pitch = (l) => Math.abs((l.y0 + l.y1) / 2 - mid) / lineH;
       const textLike = isLineEnd(got);
+      // (after a full line: a paragraph's last words follow a line that runs the width of the text)
+      const wide = (l) => Math.max(...l.words.map((w) => w.x1)) - Math.min(...l.words.map((w) => w.x0)) > (bx1 - bx0) * 0.6;
       const inRhythm = !old.length && textLike && y1 - y0 < lineH * 1.4 &&
-        raw.some((l) => l.y1 < mid && pitch(l) > 0.8 && pitch(l) < 2) && raw.every((l) => l.y1 < y0 || l.y0 > y1 || inBand.includes(l));
+        raw.some((l) => l.y1 < mid && pitch(l) > 0.8 && pitch(l) < 2 && wide(l)) && raw.every((l) => l.y1 < y0 || l.y0 > y1 || inBand.includes(l));
       const better = weak && meanConf >= Math.max(45, wordConf(old) + 15) && letters(got) >= Math.max(3, letters(old) * 0.7);
       if (!better && ((meanConf < (old.length ? 60 : 50) && !inRhythm) || letters(got) < Math.max(inRhythm ? (cutOff(got) ? 1 : 2) : 3, letters(old) * 1.15))) continue;
       // the new reading is clearly fuller: it takes the place of whatever was recognised in this band (keeping the
@@ -544,11 +549,12 @@
       const line = { words: got, rowH: lineH, base: gy1 - (gy1 - gy0) * 0.2, y0: gy0, y1: gy1, refilled: true };
       // it replaces the lines centred in this band (and a weak line two lines tall: two lines read as one); a line
       // of its own above or below that only reaches into the band (low letters) stays
-      // (the tall line only when the new reading has about as much text as it and the lines centred here
-      // together: a curled line is tall too, and its words are not in this band's reading)
+      // (a tall line of real words only when the new reading has about as much text as it and the lines centred
+      // here together: a curled line is tall too, and its words are not in this band's reading)
       const centred = inBand.filter((l) => (l.y0 + l.y1) / 2 >= y0 && (l.y0 + l.y1) / 2 <= y1);
       const tall = inBand.filter((l) => !centred.includes(l) && l.y1 - l.y0 > lineH * 1.6 && weakLine(l));
-      const replaced = centred.concat(tall.length && letters(got) >= letters(centred.concat(tall).flatMap((l) => l.words)) * 0.8 ? tall : []);
+      const realLine = (l) => wordConf(l.words) >= 50 && l.words.filter((w) => /\p{L}{2}/u.test(w.text)).length >= 3;
+      const replaced = centred.concat(tall.filter((l) => !realLine(l) || letters(got) >= letters(centred.concat(tall).flatMap((k) => k.words)) * 0.8));
       let at = replaced.length ? raw.indexOf(replaced[0]) : raw.findIndex((l) => l.y0 > gy0);
       for (const l of replaced) raw.splice(raw.indexOf(l), 1);
       if (replaced.length) at = Math.min(at, raw.length);
@@ -958,7 +964,8 @@
       const wordsOverlap = (i, j) => {
         const A = boxesOf(i);
         const B = boxesOf(j);
-        if (!A.length || !B.length) return true;
+        const long = (l) => (l.text.match(/\p{L}/gu) || []).length >= 10;
+        if (!A.length || !B.length || !long(lines[i]) || !long(lines[j])) return true;
         const hit = (ws, os) => ws.filter((w) => os.some((o) => Math.min(w.y1, o.y1) - Math.max(w.y0, o.y0) > 0.4 * Math.min(w.y1 - w.y0, o.y1 - o.y0) &&
           Math.min(w.x1, o.x1) - Math.max(w.x0, o.x0) > 0.3 * Math.min(w.x1 - w.x0, o.x1 - o.x0))).length;
         return hit(A, B) >= A.length * 0.3 || hit(B, A) >= B.length * 0.3;
