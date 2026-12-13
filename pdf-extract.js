@@ -383,7 +383,7 @@
     for (const b of bands) {
       const y0 = b.y0 * f;
       const y1 = (b.y1 + 1) * f;
-      if (y1 - y0 < lineH * 0.3 || y1 - y0 > lineH * 2.6 || redone >= 12) continue;
+      if (y1 - y0 < lineH * 0.3 || y1 - y0 > lineH * 2.6 || redone >= 16) continue;
       // inked width of the band vs width covered by recognised words that sit in it
       let inked = 0;
       let covered = 0;
@@ -407,7 +407,13 @@
         const X = x * f + f / 2;
         if (spans.some(([a, c]) => X >= a - lineH * 0.5 && X <= c + lineH * 0.5)) covered++;
       }
-      if (inked < (cx1 - cx0) * 0.04 || covered >= inked * 0.8) continue;
+      // a line read as junk (a bent or blurred line that Tesseract cut wrongly) is read again on its own too
+      const wordConf = (ws) => (ws.length ? ws.reduce((n, w) => n + w.conf, 0) / ws.length : 0);
+      // (unsure, mostly scraps that are not words, or as tall as two lines: two lines read as one)
+      const weakLine = (l) => wordConf(l.words) < 50 || l.y1 - l.y0 > lineH * 1.6 ||
+        l.words.filter((w) => !/\p{L}{2}/u.test(w.text)).length >= Math.max(2, l.words.length * 0.3);
+      const weak = kept.some((l) => l.words.length >= 2 && weakLine(l));
+      if (inked < (cx1 - cx0) * 0.04 || (covered >= inked * 0.8 && !weak)) continue;
       redone++;
       // the crop is at least a line high (a word without tall letters makes a thin band) and, around a short
       // line, only as wide as its ink: Tesseract reads one word better without a page width of blank paper
@@ -457,7 +463,8 @@
         letters(got) >= 3 && letters(got) >= got.reduce((n, w) => n + w.text.replace(/\p{M}/gu, '').length, 0) * 0.55;
       const inRhythm = !old.length && textLike && y1 - y0 < lineH * 1.4 &&
         raw.some((l) => l.y1 < mid && pitch(l) > 0.8 && pitch(l) < 2) && raw.every((l) => l.y1 < y0 || l.y0 > y1 || inBand.includes(l));
-      if ((meanConf < (old.length ? 60 : 50) && !inRhythm) || letters(got) < Math.max(3, letters(old) * 1.15)) continue;
+      const better = weak && meanConf >= Math.max(45, wordConf(old) + 15) && letters(got) >= Math.max(3, letters(old) * 0.7);
+      if (!better && ((meanConf < (old.length ? 60 : 50) && !inRhythm) || letters(got) < Math.max(3, letters(old) * 1.15))) continue;
       // the new reading is clearly fuller: it takes the place of whatever was recognised in this band (keeping the
       // reading order, which follows columns), or goes before the first line below it
       const gy0 = Math.min(...got.map((w) => w.y0));
