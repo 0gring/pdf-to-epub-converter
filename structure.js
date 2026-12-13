@@ -789,7 +789,7 @@
       // the same inside a word with niqqud or with another maqaf in it (רַך"כַּף, שתיים"ועוד־שתיים)
       if (!/^["״”']/.test(t)) {
         const L = '[\u05D0-\u05EA][\u0591-\u05C7]*';
-        const r = t.replace(new RegExp(`(?<=${L}${L})["״”*](?=(?:${L}){2})`, 'g'), '\u05BE');
+        const r = t.replace(new RegExp(`(?<=${L}${L})[-\u05BE]?["״”*][-\u05BE]?(?=(?:${L}){2})`, 'g'), (x) => (x.includes('-') ? '-' : '\u05BE'));
         if (r !== t) { tokens[i] = r; changed = true; continue; }
       }
       // a final ך inside a word is not a letter there: a maqaf ("פשטידותךבשר"), a final ן with its maqaf

@@ -877,7 +877,8 @@
         // spaced-out font, "הקללות-שאין-עליהן-מחילה", reads at a very low confidence)
         const letters = (text.match(/\p{L}/gu) || []).length;
         const wordy = conf >= 10 && letters >= 10 && letters >= text.replace(/\s/g, '').length * 0.75 &&
-          text.split(/[\s\-\u05BE"*]+/).filter((w) => (w.match(/\p{L}/gu) || []).length >= 3).length >= 2;
+          text.split(/[\s\-\u05BE"*]+/).filter((w) => (w.match(/\p{L}/gu) || []).length >= 3).length >= 2 &&
+          text.split(/\s+/).filter((w) => (w.match(/\p{L}/gu) || []).length >= 3).length >= text.split(/\s+/).length * 0.6;
         if (((conf < 45 && !/\p{L}{2}/u.test(text)) || (conf < 25 && !wordy)) && !seg.words.every((w) => w.inRhythm)) continue;
         confSum += conf * text.length;
         confChars += text.length;
