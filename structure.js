@@ -310,7 +310,9 @@
             // a first-line indent starts a paragraph
             (indent && !centered && (SENTENCE_END.test(a.text) || prevShort)) ||
             // the previous line stopped well before the right edge: end of a paragraph (or a short verse line)
-            prevShort;
+            prevShort ||
+            // "פרק 14" alone at the top of a page opens a chapter, even after a sentence the page before left open
+            (l.ocr && !samePage && centered && CHAPTER_WORD.test(l.text.trim()) && l.text.trim().split(/\s+/).length <= 2 && l.text.trim().length <= 12);
         }
         if (brk) {
           flush();
@@ -655,7 +657,13 @@
       const after = blocks[i + 2];
       const hasNum = numLine(prev, im.page) || (prev && chapterHead(prev) && prev.page === im.page);
       if (numLine(prev, im.page)) toHeading(prev);
-      if (titleLine(next, im.page) && (hasNum || (next.centered && after && after.type === 'p' && after.page === im.page))) {
+      // (right after "פרק N" and its picture, a title may have a comma or a stray mark at its start: דם, בשר ועצם)
+      const looseTitle = (x) => x && x.type === 'p' && x.ocr && x.page === im.page && x.text.trim().length < 50 &&
+        x.text.trim().split(/\s+/).length <= 8 && !/[.;:!?]["”״']?$/.test(x.text.trim()) &&
+        (x.text.match(/[\p{L}\p{M}]/gu) || []).length >= x.text.replace(/\s/g, '').length * 0.75;
+      if ((titleLine(next, im.page) || (hasNum && looseTitle(next))) && (hasNum || (next.centered && after && after.type === 'p' && after.page === im.page))) {
+        // a stray "(" or "[" at the start of the title with nothing closing it is a scan speck: "(ביע האש"
+        if (hasNum && /^[(\[{|]/.test(next.text.trim()) && !/[)\]}]/.test(next.text)) next.text = next.text.trim().slice(1).trim();
         toHeading(next);
         if (!hasNum) next.orphanTitle = true;
       }
@@ -728,7 +736,9 @@
     const trusted = new Array(n).fill(false);
     for (let i = len.indexOf(Math.max(...len)); i >= 0; i = from[i]) trusted[i] = true;
     for (let i = 0; i < n; i++) {
-      if (trusted[i] || !tok[i] || /\p{L}{3}/u.test(tok[i])) continue;
+      // (a bare "פרק" whose number the scan lost gets one too)
+      const bare = !tok[i] && !/\s/.test(heads[i][0].text.trim());
+      if (trusted[i] || (!tok[i] && !bare) || (tok[i] && /\p{L}{3}/u.test(tok[i]))) continue;
       let p = i - 1;
       while (p >= 0 && !trusted[p]) p--;
       let q = i + 1;
@@ -737,7 +747,7 @@
       if (p >= 0 && q < n) { if (val[q] - val[p] === q - p) num = val[p] + (i - p); } else if (p >= 0) num = val[p] + (i - p); else if (q < n && val[q] - (q - i) >= 1) num = val[q] - (q - i);
       if (num === null) continue;
       const [b] = heads[i];
-      b.text = b.text.trim().replace(/\S{1,3}$/, String(num));
+      b.text = bare ? `${b.text.trim()} ${num}` : b.text.trim().replace(/\S{1,3}$/, String(num));
       b.runs = [{ text: b.text }];
     }
   }
@@ -775,6 +785,25 @@
         tokens[i] = f(m[2] + m[3]) >= 2 && f(m[2] + m[3]) > f(m[2]) ? `${m[1]}${m[2]}${m[3]}${m[4]}` : `${m[1]}${m[2]}\u05BE${m[3]}${m[4]}`;
         changed = true;
         continue;
+      }
+      // the same inside a word with niqqud or with another maqaf in it (רַך"כַּף, שתיים"ועוד־שתיים)
+      if (!/^["״”']/.test(t)) {
+        const L = '[\u05D0-\u05EA][\u0591-\u05C7]*';
+        const r = t.replace(new RegExp(`(?<=${L}${L})["״”*](?=(?:${L}){2})`, 'g'), '\u05BE');
+        if (r !== t) { tokens[i] = r; changed = true; continue; }
+      }
+      // a final ך inside a word is not a letter there: a maqaf ("פשטידותךבשר"), a final ן with its maqaf
+      // ("עיךהזעם") or a speck ("למעשךה"). The book's own words choose which one.
+      m = t.match(/^([^\u05D0-\u05EA]*)([\u05D0-\u05EA]{2,})ך([\u05D0-\u05EA]+)([^\u05D0-\u05EA]*)$/);
+      if (m && f(m[2] + 'ך' + m[3]) <= 1) {
+        const [, pre, a, b, post] = m;
+        const fa = fixFinals(a);
+        const opts = [
+          [f(fixFinals(a + b)), `${a}${b}`],
+          [b.length >= 2 ? Math.min(f(fa), f(b)) : 0, `${fa}\u05BE${b}`],
+          [b.length >= 2 ? Math.min(f(a + 'ן'), f(b)) : 0, `${a}ן\u05BE${b}`],
+        ].sort((x, y) => y[0] - x[0]);
+        if (opts[0][0] >= 2) { tokens[i] = pre + fixFinals(opts[0][1]).replace(/[כמנפצ](?=\u05BE)/g, (c) => FINAL[c]) + post; changed = true; continue; }
       }
       // an opening quote mark read as one or two yods ("יידובי?", "יילמה")
       m = t.replace(NIQQUD, '').match(/^(י{1,2})([\u05D0-\u05EA]{2,})([^\u05D0-\u05EA]*)$/);

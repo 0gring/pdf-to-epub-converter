@@ -873,7 +873,12 @@
         const text = seg.words.map((w) => w.text).join(' ').replace(/\s+/g, ' ');
         const conf = seg.words.reduce((sum, w) => sum + w.conf * w.text.length, 0) / Math.max(1, text.length);
         // specks and smudges come back as low-confidence lines without real words
-        if (((conf < 45 && !/\p{L}{2}/u.test(text)) || conf < 25) && !seg.words.every((w) => w.inRhythm)) continue;
+        // (a line of real-looking words is kept even when Tesseract doubts it: a title in a decorative or
+        // spaced-out font, "הקללות-שאין-עליהן-מחילה", reads at a very low confidence)
+        const letters = (text.match(/\p{L}/gu) || []).length;
+        const wordy = conf >= 10 && letters >= 10 && letters >= text.replace(/\s/g, '').length * 0.75 &&
+          text.split(/[\s\-\u05BE"*]+/).filter((w) => (w.match(/\p{L}/gu) || []).length >= 3).length >= 2;
+        if (((conf < 45 && !/\p{L}{2}/u.test(text)) || (conf < 25 && !wordy)) && !seg.words.every((w) => w.inRhythm)) continue;
         confSum += conf * text.length;
         confChars += text.length;
         const left = Math.min(...seg.words.map((w) => w.x0));
