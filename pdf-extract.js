@@ -364,10 +364,24 @@
     const inkBelow = (sample[Math.floor(sample.length * 0.9)] || 255) - 70;
     const cx0 = Math.floor(bx0 / f);
     const cx1 = Math.ceil(bx1 / f);
+    // ink is looked for a little past the text column too (on a skewed or curled page a short line's first
+    // word sits beyond the column's edge), but not in columns inked all the way down (the page edge, a shadow)
+    const mx = Math.round((lineH * 0.6) / f);
+    const ex0 = Math.max(0, cx0 - mx);
+    const ex1 = Math.min(W, cx1 + mx);
+    const ty0 = Math.max(0, Math.floor(Math.min(...raw.map((l) => l.y0)) / f));
+    const ty1 = Math.min(H, Math.ceil(Math.max(...raw.map((l) => l.y1)) / f));
+    const useCol = [];
+    for (let x = ex0; x < ex1; x++) {
+      if (x >= cx0 && x < cx1) { useCol.push(x); continue; }
+      let n = 0;
+      for (let y = ty0; y < ty1; y++) if (lum(x, y) < inkBelow) n++;
+      if (n < (ty1 - ty0) * 0.3) useCol.push(x);
+    }
     const rowInk = [];
     for (let y = 0; y < H; y++) {
       let n = 0;
-      for (let x = cx0; x < cx1; x++) if (lum(x, y) < inkBelow) n++;
+      for (const x of useCol) if (lum(x, y) < inkBelow) n++;
       rowInk.push(n / Math.max(1, cx1 - cx0));
     }
     // bands of inked rows, the height of a text line (a few dots of ink in a row are enough: a short last line
@@ -380,6 +394,29 @@
         // a thin gap inside a short band (between a letter's parts) does not end it; a gap between two lines does
         if (b && (y - b.y1 <= 1 || ((y - b.y1) * f <= Math.max(2 * f, lineH * 0.18) && (y - b.y0) * f < lineH * 0.9))) b.y1 = y; else bands.push({ y0: y, y1: y });
       }
+    }
+    // a band taller than a line where a faint short line ran into the next one (bridged over its thin gap
+    // above) is cut at the blank rows inside it
+    for (let i = 0; i < bands.length; i++) {
+      const b = bands[i];
+      if ((b.y1 - b.y0 + 1) * f <= lineH * 1.3) continue;
+      const minPart = Math.ceil((lineH * 0.3) / f);
+      for (let y = b.y0 + minPart; y <= b.y1 - minPart; y++) {
+        if (rowInk[y] > minInk) continue;
+        let e = y;
+        while (e + 1 <= b.y1 && rowInk[e + 1] <= minInk) e++;
+        bands.splice(i + 1, 0, { y0: e + 1, y1: b.y1 });
+        b.y1 = y - 1;
+        break;
+      }
+    }
+    // a short line with little ink (two letters and a quote mark) breaks into thin pieces where its strokes
+    // run out: pieces close together that are still no taller than a line together are one line
+    for (let i = 0; i + 1 < bands.length; i++) {
+      const b = bands[i];
+      const n = bands[i + 1];
+      if ((n.y0 - b.y1) * f <= lineH * 0.3 && (n.y1 - b.y0 + 1) * f <= lineH * 1.1 &&
+        ((b.y1 - b.y0 + 1) * f < lineH * 0.6 || (n.y1 - n.y0 + 1) * f < lineH * 0.6)) { b.y1 = n.y1; bands.splice(i + 1, 1); i--; }
     }
     let redone = 0;
     let reread = 0;
@@ -400,7 +437,7 @@
       const spans = kept.flatMap((l) => l.words.map((w) => [w.x0, w.x1]));
       let ix0 = Infinity;
       let ix1 = -Infinity;
-      for (let x = cx0; x < cx1; x++) {
+      for (const x of useCol) {
         let ink = false;
         for (let y = b.y0; y <= b.y1 && !ink; y++) if (lum(x, y) < inkBelow) ink = true;
         if (!ink) continue;
@@ -416,7 +453,7 @@
       const weakLine = (l) => wordConf(l.words) < 50 || l.y1 - l.y0 > lineH * 1.6 ||
         l.words.filter((w) => !/\p{L}{2}/u.test(w.text)).length >= Math.max(2, l.words.length * 0.3);
       const weak = kept.some((l) => l.words.length >= 2 && weakLine(l));
-      if (inked < (cx1 - cx0) * 0.04 || (covered >= inked * 0.8 && !weak)) continue;
+      if (inked < (cx1 - cx0) * 0.025 || (covered >= inked * 0.8 && !weak)) continue;
       // (each kind has its own budget: re-reading weak lines must not use up the turns of lines not read at all)
       if (covered >= inked * 0.8 ? reread++ >= 12 : redone++ >= 12) continue;
       // the crop is at least a line high (a word without tall letters makes a thin band) and, around a short
@@ -431,7 +468,7 @@
       const rh = Math.min(canvas.height, Math.round(midY + half)) - ry;
       // read the crop as one line; `zoom` > 1 enlarges it on a wide white margin (a lone short word is read far
       // better that way than in a tight crop)
-      const readBand = async (zoom) => {
+      const readBand = async (zoom, keepSpecks = false) => {
         const m = zoom > 1 ? Math.round(lineH * zoom) : 0;
         const crop = document.createElement('canvas');
         crop.width = rw * zoom + 2 * m;
@@ -443,10 +480,10 @@
         cctx.drawImage(canvas, rx, ry, rw, rh, m, m, rw * zoom, rh * zoom);
         let data;
         try {
-          await worker.setParameters({ tessedit_pageseg_mode: '7' }); // a single text line
+          await worker.setParameters({ tessedit_pageseg_mode: '7', textord_noise_rejwords: keepSpecks ? '0' : '1', textord_noise_rejrows: keepSpecks ? '0' : '1' }); // a single text line
           ({ data } = await worker.recognize(crop, {}, { blocks: true, text: false, hocr: true }));
         } finally {
-          await worker.setParameters({ tessedit_pageseg_mode: String(o.ocr.psm || 3) });
+          await worker.setParameters({ tessedit_pageseg_mode: String(o.ocr.psm || 3), textord_noise_rejwords: '1', textord_noise_rejrows: '1' });
           crop.width = crop.height = 0;
         }
         const alts = parseChoices(data.hocr);
@@ -475,12 +512,18 @@
       const isTextLike = (g) => g.length > 0 && g.length <= 4 && g.every((w) => /^[\p{L}\p{M}"'״׳”.,!?:;()\-–־]+$/u.test(w.text) ||
         (g.length > 1 && /^\d$/.test(w.text))) && g.some((w) => letters([w]) >= 2) &&
         letters(g) >= g.reduce((n, w) => n + core(w.text).length, 0) * 0.55;
+      // speech cut off after one letter ("מה בדיוק אתה מתכוון ל –?"): a sure letter and a dash
+      const cutOff = (g) => g.length >= 2 && g.length <= 3 && /^[\p{L}]$/u.test(g[0].text) && g[0].conf >= 85 &&
+        g.slice(1).every((w) => /^[-–־"'״”?!.]+$/.test(w.text)) && g.slice(1).some((w) => /[-–־]/.test(w.text));
+      const isLineEnd = (g) => isTextLike(g) || cutOff(g);
       const old = kept.flatMap((l) => l.words);
       let got = await readBand(1);
-      // a short line of ink nothing was read from: try once more, enlarged
-      if (short && !old.length && !isTextLike(got)) {
-        const again = await readBand(2);
-        if (isTextLike(again)) got = again;
+      // a short line of ink nothing was read from: try once more, enlarged, and once more without Tesseract's
+      // noise filter (it can throw away a lone short word, "פְּרֶד.", as specks)
+      for (const keepSpecks of [false, true]) {
+        if (!short || old.length || isLineEnd(got)) break;
+        const again = await readBand(2, keepSpecks);
+        if (isLineEnd(again)) got = again;
       }
       const meanConf = got.length ? got.reduce((n, w) => n + w.conf, 0) / got.length : 0;
       // A short line in the regular rhythm of the text (a paragraph's last word or two, with text lines above
@@ -488,21 +531,24 @@
       // is worse than a misread letter, which the later word checks can still fix.
       const mid = (y0 + y1) / 2;
       const pitch = (l) => Math.abs((l.y0 + l.y1) / 2 - mid) / lineH;
-      const textLike = isTextLike(got);
+      const textLike = isLineEnd(got);
       const inRhythm = !old.length && textLike && y1 - y0 < lineH * 1.4 &&
         raw.some((l) => l.y1 < mid && pitch(l) > 0.8 && pitch(l) < 2) && raw.every((l) => l.y1 < y0 || l.y0 > y1 || inBand.includes(l));
       const better = weak && meanConf >= Math.max(45, wordConf(old) + 15) && letters(got) >= Math.max(3, letters(old) * 0.7);
-      if (!better && ((meanConf < (old.length ? 60 : 50) && !inRhythm) || letters(got) < Math.max(inRhythm ? 2 : 3, letters(old) * 1.15))) continue;
+      if (!better && ((meanConf < (old.length ? 60 : 50) && !inRhythm) || letters(got) < Math.max(inRhythm ? (cutOff(got) ? 1 : 2) : 3, letters(old) * 1.15))) continue;
       // the new reading is clearly fuller: it takes the place of whatever was recognised in this band (keeping the
       // reading order, which follows columns), or goes before the first line below it
       const gy0 = Math.min(...got.map((w) => w.y0));
       const gy1 = Math.max(...got.map((w) => w.y1));
-      if (inRhythm && meanConf < 50) for (const w of got) w.inRhythm = true; // (kept below despite the low confidence)
+      if (inRhythm && (meanConf < 50 || cutOff(got))) for (const w of got) w.inRhythm = true; // (kept below despite the low confidence)
       const line = { words: got, rowH: lineH, base: gy1 - (gy1 - gy0) * 0.2, y0: gy0, y1: gy1, refilled: true };
       // it replaces the lines centred in this band (and a weak line two lines tall: two lines read as one); a line
       // of its own above or below that only reaches into the band (low letters) stays
-      const replaced = inBand.filter((l) => ((l.y0 + l.y1) / 2 >= y0 && (l.y0 + l.y1) / 2 <= y1) ||
-        (l.y1 - l.y0 > lineH * 1.6 && weakLine(l)));
+      // (the tall line only when the new reading has about as much text as it and the lines centred here
+      // together: a curled line is tall too, and its words are not in this band's reading)
+      const centred = inBand.filter((l) => (l.y0 + l.y1) / 2 >= y0 && (l.y0 + l.y1) / 2 <= y1);
+      const tall = inBand.filter((l) => !centred.includes(l) && l.y1 - l.y0 > lineH * 1.6 && weakLine(l));
+      const replaced = centred.concat(tall.length && letters(got) >= letters(centred.concat(tall).flatMap((l) => l.words)) * 0.8 ? tall : []);
       let at = replaced.length ? raw.indexOf(replaced[0]) : raw.findIndex((l) => l.y0 > gy0);
       for (const l of replaced) raw.splice(raw.indexOf(l), 1);
       if (replaced.length) at = Math.min(at, raw.length);
@@ -867,6 +913,7 @@
       if (!(o.ocr && o.ocr.fillGaps === false)) await fillMissedLines(canvas, raw, worker, o);
       const ordered = splitColumns(joinFragments(splitRows(raw)));
       const lines = [];
+      const wordBoxes = new Map(); // line -> its words in canvas pixels (for the ghost-line check)
       let confSum = 0;
       let confChars = 0;
       for (const seg of ordered) {
@@ -876,7 +923,7 @@
         // (a line of real-looking words is kept even when Tesseract doubts it: a title in a decorative or
         // spaced-out font, "הקללות-שאין-עליהן-מחילה", reads at a very low confidence)
         const letters = (text.match(/\p{L}/gu) || []).length;
-        const wordy = conf >= 10 && letters >= 10 && letters >= text.replace(/\s/g, '').length * 0.75 &&
+        const wordy = conf >= 10 && letters >= 10 && letters >= text.replace(/[\s\p{M}]/gu, '').length * 0.75 &&
           text.split(/[\s\-\u05BE"*]+/).filter((w) => (w.match(/\p{L}/gu) || []).length >= 3).length >= 2 &&
           text.split(/\s+/).filter((w) => (w.match(/\p{L}/gu) || []).length >= 3).length >= text.split(/\s+/).length * 0.6;
         if (((conf < 45 && !/\p{L}{2}/u.test(text)) || (conf < 25 && !wordy)) && !seg.words.every((w) => w.inRhythm)) continue;
@@ -899,18 +946,30 @@
           wconf: seg.words.map((w) => w.conf), // per word, in the order of `text` (used by the book dictionary)
           walts: seg.words.map((w) => compactAlts(w.alts)), // per word: per character [[char, confidence], ...] (context correction)
         });
+        wordBoxes.set(lines[lines.length - 1], seg.words);
       }
 
       // Tesseract sometimes adds "ghost" lines of junk on top of real ones (often on enlarged scans). Real
-      // lines never overlap, so of two lines that do, keep the more confident one.
+      // lines never overlap, so of two lines that do, keep the more confident one. (A line curled at the end of
+      // a bent page is as tall as two lines and its box reaches into the next line: its words do not, so the
+      // words of the two lines must overlap too.)
       const ghost = new Set();
+      const boxesOf = (i) => wordBoxes.get(lines[i]) || [];
+      const wordsOverlap = (i, j) => {
+        const A = boxesOf(i);
+        const B = boxesOf(j);
+        if (!A.length || !B.length) return true;
+        const hit = (ws, os) => ws.filter((w) => os.some((o) => Math.min(w.y1, o.y1) - Math.max(w.y0, o.y0) > 0.4 * Math.min(w.y1 - w.y0, o.y1 - o.y0) &&
+          Math.min(w.x1, o.x1) - Math.max(w.x0, o.x0) > 0.3 * Math.min(w.x1 - w.x0, o.x1 - o.x0))).length;
+        return hit(A, B) >= A.length * 0.3 || hit(B, A) >= B.length * 0.3;
+      };
       for (let i = 0; i < lines.length; i++) {
         for (let j = i + 1; j < lines.length; j++) {
           const a = lines[i];
           const b = lines[j];
           const vy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
           const vx = Math.min(a.right, b.right) - Math.max(a.left, b.left);
-          if (vy > 0.4 * Math.min(a.bottom - a.top, b.bottom - b.top) && vx > 0.3 * Math.min(a.right - a.left, b.right - b.left)) {
+          if (vy > 0.4 * Math.min(a.bottom - a.top, b.bottom - b.top) && vx > 0.3 * Math.min(a.right - a.left, b.right - b.left) && wordsOverlap(i, j)) {
             ghost.add(a.conf * a.text.length >= b.conf * b.text.length ? b : a);
           }
         }
