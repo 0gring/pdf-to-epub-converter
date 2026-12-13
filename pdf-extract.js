@@ -370,10 +370,12 @@
       for (let x = cx0; x < cx1; x++) if (lum(x, y) < inkBelow) n++;
       rowInk.push(n / Math.max(1, cx1 - cx0));
     }
-    // bands of inked rows, the height of a text line
+    // bands of inked rows, the height of a text line (a few dots of ink in a row are enough: a short last line
+    // of one small word has little ink across the page width)
+    const minInk = Math.min(0.02, 4 / Math.max(1, cx1 - cx0));
     const bands = [];
     for (let y = 0; y < H; y++) {
-      if (rowInk[y] > 0.02) {
+      if (rowInk[y] > minInk) {
         const b = bands[bands.length - 1];
         // a thin gap inside a short band (between a letter's parts) does not end it; a gap between two lines does
         if (b && (y - b.y1 <= 1 || ((y - b.y1) * f <= Math.max(2 * f, lineH * 0.18) && (y - b.y0) * f < lineH * 0.9))) b.y1 = y; else bands.push({ y0: y, y1: y });
@@ -427,55 +429,83 @@
       const ry = Math.max(0, Math.round(midY - half));
       const rw = Math.min(canvas.width, Math.round((short ? ix1 + lineH : bx1) + pad)) - rx;
       const rh = Math.min(canvas.height, Math.round(midY + half)) - ry;
-      const crop = document.createElement('canvas');
-      crop.width = rw;
-      crop.height = rh;
-      crop.getContext('2d').drawImage(canvas, rx, ry, rw, rh, 0, 0, rw, rh);
-      let data;
-      try {
-        await worker.setParameters({ tessedit_pageseg_mode: '7' }); // a single text line
-        ({ data } = await worker.recognize(crop, {}, { blocks: true, text: false, hocr: true }));
-      } finally {
-        await worker.setParameters({ tessedit_pageseg_mode: String(o.ocr.psm || 3) });
-        crop.width = crop.height = 0;
-      }
-      const alts = parseChoices(data.hocr);
-      const got = [];
-      for (const bl of data.blocks || []) {
-        for (const para of bl.paragraphs || []) {
-          for (const line of para.lines || []) {
-            for (const w of line.words || []) {
-              const text = (w.text || '').replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '').trim();
-              if (!text) continue;
-              got.push({ text, x0: w.bbox.x0 + rx, x1: w.bbox.x1 + rx, y0: w.bbox.y0 + ry, y1: w.bbox.y1 + ry, conf: w.confidence,
-                alts: alignChoices(text, alts.get(`${w.bbox.x0},${w.bbox.y0},${w.bbox.x1},${w.bbox.y1}`)) });
+      // read the crop as one line; `zoom` > 1 enlarges it on a wide white margin (a lone short word is read far
+      // better that way than in a tight crop)
+      const readBand = async (zoom) => {
+        const m = zoom > 1 ? Math.round(lineH * zoom) : 0;
+        const crop = document.createElement('canvas');
+        crop.width = rw * zoom + 2 * m;
+        crop.height = rh * zoom + 2 * m;
+        const cctx = crop.getContext('2d');
+        cctx.fillStyle = '#fff';
+        cctx.fillRect(0, 0, crop.width, crop.height);
+        cctx.imageSmoothingQuality = 'high';
+        cctx.drawImage(canvas, rx, ry, rw, rh, m, m, rw * zoom, rh * zoom);
+        let data;
+        try {
+          await worker.setParameters({ tessedit_pageseg_mode: '7' }); // a single text line
+          ({ data } = await worker.recognize(crop, {}, { blocks: true, text: false, hocr: true }));
+        } finally {
+          await worker.setParameters({ tessedit_pageseg_mode: String(o.ocr.psm || 3) });
+          crop.width = crop.height = 0;
+        }
+        const alts = parseChoices(data.hocr);
+        const words = [];
+        const X = (v) => (v - m) / zoom + rx;
+        const Y = (v) => (v - m) / zoom + ry;
+        for (const bl of data.blocks || []) {
+          for (const para of bl.paragraphs || []) {
+            for (const line of para.lines || []) {
+              for (const w of line.words || []) {
+                // scraps of ink (|, >, ], =) read beside a word are not text
+                const text = (w.text || '').replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '').replace(/^[|>\]\[=]+|[|>\]\[=]+(?=[.,!?:;"'״׳”]*$)/g, '').trim();
+                if (!text) continue;
+                words.push({ text, x0: X(w.bbox.x0), x1: X(w.bbox.x1), y0: Y(w.bbox.y0), y1: Y(w.bbox.y1), conf: w.confidence,
+                  alts: alignChoices(text, alts.get(`${w.bbox.x0},${w.bbox.y0},${w.bbox.x1},${w.bbox.y1}`)) });
+              }
             }
           }
         }
-      }
+        return words;
+      };
       const letters = (ws) => ws.reduce((n, w) => n + (w.text.match(/\p{L}/gu) || []).length, 0);
-      const meanConf = got.length ? got.reduce((n, w) => n + w.conf, 0) / got.length : 0;
+      // (quotes, dots and commas around a word, as at the end of a paragraph, are not counted against it)
+      const core = (t) => t.replace(/\p{M}/gu, '').replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '');
+      // (a lone digit next to a word is usually a misread "!"; "לא?" or "כן." end paragraphs with two letters)
+      const isTextLike = (g) => g.length > 0 && g.length <= 4 && g.every((w) => /^[\p{L}\p{M}"'״׳”.,!?:;()\-–־]+$/u.test(w.text) ||
+        (g.length > 1 && /^\d$/.test(w.text))) && g.some((w) => letters([w]) >= 2) &&
+        letters(g) >= g.reduce((n, w) => n + core(w.text).length, 0) * 0.55;
       const old = kept.flatMap((l) => l.words);
+      let got = await readBand(1);
+      // a short line of ink nothing was read from: try once more, enlarged
+      if (short && !old.length && !isTextLike(got)) {
+        const again = await readBand(2);
+        if (isTextLike(again)) got = again;
+      }
+      const meanConf = got.length ? got.reduce((n, w) => n + w.conf, 0) / got.length : 0;
       // A short line in the regular rhythm of the text (a paragraph's last word or two, with text lines above
       // and below at line spacing) is text even when Tesseract is unsure of it: losing a paragraph's last word
       // is worse than a misread letter, which the later word checks can still fix.
       const mid = (y0 + y1) / 2;
       const pitch = (l) => Math.abs((l.y0 + l.y1) / 2 - mid) / lineH;
-      const textLike = got.length <= 4 && got.every((w) => /^[\p{L}\p{M}"'״׳”.,!?:;()\-–־]+$/u.test(w.text)) &&
-        letters(got) >= 3 && letters(got) >= got.reduce((n, w) => n + w.text.replace(/\p{M}/gu, '').length, 0) * 0.55;
+      const textLike = isTextLike(got);
       const inRhythm = !old.length && textLike && y1 - y0 < lineH * 1.4 &&
         raw.some((l) => l.y1 < mid && pitch(l) > 0.8 && pitch(l) < 2) && raw.every((l) => l.y1 < y0 || l.y0 > y1 || inBand.includes(l));
       const better = weak && meanConf >= Math.max(45, wordConf(old) + 15) && letters(got) >= Math.max(3, letters(old) * 0.7);
-      if (!better && ((meanConf < (old.length ? 60 : 50) && !inRhythm) || letters(got) < Math.max(3, letters(old) * 1.15))) continue;
+      if (!better && ((meanConf < (old.length ? 60 : 50) && !inRhythm) || letters(got) < Math.max(inRhythm ? 2 : 3, letters(old) * 1.15))) continue;
       // the new reading is clearly fuller: it takes the place of whatever was recognised in this band (keeping the
       // reading order, which follows columns), or goes before the first line below it
       const gy0 = Math.min(...got.map((w) => w.y0));
       const gy1 = Math.max(...got.map((w) => w.y1));
       if (inRhythm && meanConf < 50) for (const w of got) w.inRhythm = true; // (kept below despite the low confidence)
       const line = { words: got, rowH: lineH, base: gy1 - (gy1 - gy0) * 0.2, y0: gy0, y1: gy1, refilled: true };
-      let at = inBand.length ? raw.indexOf(inBand[0]) : raw.findIndex((l) => l.y0 > gy0);
-      for (const l of inBand) raw.splice(raw.indexOf(l), 1);
-      if (inBand.length) at = Math.min(at, raw.length);
+      // it replaces the lines centred in this band (and a weak line two lines tall: two lines read as one); a line
+      // of its own above or below that only reaches into the band (low letters) stays
+      const replaced = inBand.filter((l) => ((l.y0 + l.y1) / 2 >= y0 && (l.y0 + l.y1) / 2 <= y1) ||
+        (l.y1 - l.y0 > lineH * 1.6 && weakLine(l)));
+      let at = replaced.length ? raw.indexOf(replaced[0]) : raw.findIndex((l) => l.y0 > gy0);
+      for (const l of replaced) raw.splice(raw.indexOf(l), 1);
+      if (replaced.length) at = Math.min(at, raw.length);
       if (at < 0) raw.push(line); else raw.splice(at, 0, line);
     }
   }
@@ -812,8 +842,17 @@
                 const text = w.text.replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '').trim();
                 return { text, x0: w.bbox.x0, x1: w.bbox.x1, y0: w.bbox.y0, y1: w.bbox.y1, conf: w.confidence, alts: alignChoices(text, altsByBox.get(`${w.bbox.x0},${w.bbox.y0},${w.bbox.x1},${w.bbox.y1}`)) };
               });
+            // a scrap with no letters stretching far above or below the line (a smudge read as "-" or "|") is
+            // dropped: it would make the line look two lines tall, and the line would then be lost as a "ghost"
+            const hs = words.map((w) => w.y1 - w.y0).sort((p, q) => p - q);
+            const mh = hs[Math.floor(hs.length / 2)];
+            for (let k = words.length - 1; k >= 0 && words.length > 1; k--) {
+              const w = words[k];
+              if (w.y1 - w.y0 > mh * 1.8 && w.conf < 50 && !/\p{L}/u.test(w.text)) words.splice(k, 1);
+            }
             if (!words.length) continue;
-            const bb = line.bbox;
+            const bb = words.length < (line.words || []).length
+              ? { y0: Math.min(...words.map((w) => w.y0)), y1: Math.max(...words.map((w) => w.y1)) } : line.bbox;
             raw.push({
               words,
               rowH: (line.rowAttributes && line.rowAttributes.rowHeight) || (bb.y1 - bb.y0),
