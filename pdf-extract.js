@@ -535,8 +535,14 @@
       const mid = (y0 + y1) / 2;
       const pitch = (l) => Math.abs((l.y0 + l.y1) / 2 - mid) / lineH;
       const textLike = isLineEnd(got);
-      // (after a full line: a paragraph's last words follow a line that runs the width of the text)
-      const wide = (l) => Math.max(...l.words.map((w) => w.x1)) - Math.min(...l.words.map((w) => w.x0)) > (bx1 - bx0) * 0.6;
+      // (after a line of the text: one that runs the width of the text, starts at its edge or has a few words;
+      // not a chapter's short centred heading over a picture's specks)
+      const wide = (l) => {
+        const lx0 = Math.min(...l.words.map((w) => w.x0));
+        const lx1 = Math.max(...l.words.map((w) => w.x1));
+        return lx1 - lx0 > (bx1 - bx0) * 0.6 || lx1 >= bx1 - lineH * 2 || lx0 <= bx0 + lineH * 2 ||
+          l.words.filter((w) => /\p{L}{2}/u.test(w.text)).length >= 3;
+      };
       const inRhythm = !old.length && textLike && y1 - y0 < lineH * 1.4 &&
         raw.some((l) => l.y1 < mid && pitch(l) > 0.8 && pitch(l) < 2 && wide(l)) && raw.every((l) => l.y1 < y0 || l.y0 > y1 || inBand.includes(l));
       const better = weak && meanConf >= Math.max(45, wordConf(old) + 15) && letters(got) >= Math.max(3, letters(old) * 0.7);
