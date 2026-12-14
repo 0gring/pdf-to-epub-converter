@@ -608,6 +608,12 @@
           };
           const near = variants(k);
           for (const v of near) consider(v, false);
+          // a final ד read as ך (עוך, משרך, דמבלדוך): only toward a word the book uses often
+          if (!best && /[\u05D0-\u05EA]{2,}ך$/.test(k)) {
+            const v = k.slice(0, -1) + 'ד';
+            const c = freq.get(v) || 0;
+            if (c >= 10 && c >= 10 * fk) best = { to: v, count: c };
+          }
           if (!best && /[\u05D0-\u05EA]/.test(k)) {
             if (k.length >= 5) for (const v1 of near) for (const v2 of variants(v1)) if (v2 !== k) consider(v2, true);
             if (k.length >= 5) for (let j = 0; j < k.length; j++) consider(fixFinals(k.slice(0, j) + k.slice(j + 1)), true);
@@ -666,6 +672,10 @@
         if (hasNum && /^[(\[{|]/.test(next.text.trim()) && !/[)\]}]/.test(next.text)) next.text = next.text.trim().slice(1).trim();
         toHeading(next);
         if (!hasNum) next.orphanTitle = true;
+      } else if (!hasNum && next && next.type === 'h' && !next.fromOutline && !chapterHead(next) && next.page === im.page &&
+        next.text.trim().length < 50 && after && after.type === 'p' && after.page === im.page) {
+        // (a title the font sizes already made a smaller heading, its "פרק" line lost)
+        next.orphanTitle = true;
       }
     }
     const top = blocks.filter((b) => chapterHead(b) && b.level !== 99).map((b) => b.level);
@@ -687,16 +697,17 @@
       const b = blocks[i];
       const n = numOf(b);
       if (n !== null) {
-        if (last !== null && pending.length && n - last - 1 === pending.length) pending.forEach((at, k) => marks.push([at, last + 1 + k]));
+        if (last !== null && pending.length && n - last - 1 === pending.length) pending.forEach(([at, t], k) => marks.push([at, last + 1 + k, t]));
         last = n;
         pending = [];
       } else if (b.orphanTitle) {
-        pending.push(blocks[i - 1] && blocks[i - 1].type === 'img' ? i - 1 : i);
+        pending.push([blocks[i - 1] && blocks[i - 1].type === 'img' ? i - 1 : i, b]);
       }
     }
     const level = (blocks.find((b) => numOf(b) !== null) || {}).level || 1;
-    for (const [at, n] of marks.reverse()) {
+    for (const [at, n, title] of marks.reverse()) {
       const text = `${word} ${n}`;
+      title.level = level;
       blocks.splice(at, 0, { type: 'h', level, runs: [{ text }], text, rtl: true, page: blocks[at].page, restored: true });
     }
     for (const b of blocks) delete b.orphanTitle;
