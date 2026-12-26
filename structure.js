@@ -635,6 +635,198 @@
         l.runs = [Object.assign({}, l.runs[0], { text: l.text })];
       }
     }
+    const heb = lines.filter((l) => fixable(l) && /[\u05D0-\u05EA]/.test(l.text));
+    if (!heb.length) return;
+    repairWords(heb.map((l) => l.text)).forEach((t, i) => {
+      const l = heb[i];
+      if (t === l.text) return;
+      l.text = t.replace(/\s+/g, ' ').trim();
+      l.runs = [Object.assign({}, l.runs[0], { text: l.text })];
+    });
+  }
+
+  // The last pass over the OCR text of a Hebrew book, on whole words and with the whole book's evidence:
+  //  - names. A book points (niqqud) its foreign names, so a word that is often pointed is a name; a rare word that
+  //    is a name with one wrong letter is that name, and a shuruk (וּ) read as ג or נ is put back (קראנץ' -> קראוץ');
+  //  - a maqaf read as a letter between two words the book joins or uses (כלדכך -> כל-כך);
+  //  - a first letter lost together with its vowel sign left behind (ִּגמֶן -> בגמן), and a mark inside a word;
+  //  - niqqud: a word OCR points in many different ways is read by guess, and is shown without points; a word that
+  //    is mostly pointed one way gets that way everywhere it is pointed;
+  //  - spaces before "!" and "?", and "..," for an ellipsis.
+  const POINTS = /[\u0591-\u05BD\u05BF-\u05C7]/g; // (niqqud without the maqaf)
+  const HEB_WORD = /[\u05D0-\u05EA][\u05D0-\u05EA\u0591-\u05BD\u05BF-\u05C7]*(?:'[\u05D0-\u05EA\u0591-\u05BD\u05BF-\u05C7]*)?/g;
+  const NAME_PREFIX = /^(?:ו?(?:כש|לכש|מש|ש)?[הבלמכ]?)$/;
+
+  function repairWords(texts, log) {
+    const bare = (w) => w.replace(POINTS, '');
+    const note = (kind, a, b) => { if (log) log(kind, a, b); return b; };
+    let count; // skeleton -> { n, pointed, forms }
+    const pairs = new Map(); // "כל-כך" -> times the book joins the two
+    const scan = () => {
+      count = new Map();
+      for (const t of texts) {
+        for (const w of t.match(HEB_WORD) || []) {
+          const k = bare(w);
+          let e = count.get(k);
+          if (!e) count.set(k, e = { n: 0, pointed: 0, forms: new Map() });
+          e.n++;
+          if (w !== k) { e.pointed++; e.forms.set(w, (e.forms.get(w) || 0) + 1); }
+        }
+      }
+    };
+    const n = (k) => (count.get(k) || { n: 0 }).n;
+    const core = (w) => w.replace(/[^\u05D0-\u05EA'\-\u05BE]/g, '');
+    const isName = (e, share) => e.pointed >= 4 && e.pointed >= e.n * share;
+    scan();
+    for (const t of texts) for (const m of bare(t).matchAll(/(?<![\u05D0-\u05EA'"])([\u05D0-\u05EA]{2,})[-\u05BE](?=([\u05D0-\u05EA]{2,}))/g)) pairs.set(`${m[1]}-${m[2]}`, (pairs.get(`${m[1]}-${m[2]}`) || 0) + 1);
+
+    // --- marks inside words and lost first letters
+    const wild = new Map(); // words of the book by their tail without the first letter
+    for (const [k, e] of count) if (e.n >= 8 && k.length >= 4) { const r = k.slice(1); if (!wild.has(r)) wild.set(r, []); wild.get(r).push([k, e.n]); }
+    const H = '[\\u05D0-\\u05EA][\\u0591-\\u05BD\\u05BF-\\u05C7]*';
+    const P = '[\\u0591-\\u05BD\\u05BF-\\u05C7]';
+    const lost = (rest) => { // the one word of the book that ends like this, much more common than any other
+      const c = (wild.get(rest) || []).sort((a, b) => b[1] - a[1]);
+      return c.length && isName(count.get(c[0][0]), 0.1) && (c.length === 1 || c[0][1] >= 5 * c[1][1]) && c[0][1] >= 5 * n(rest) ? c[0][0] : null;
+    };
+    const reJunk = new RegExp(`((?:${H})+)([\\]\\[;%&=0-9]{1,2})(${P}*)((?:${H})+)`, 'g');
+    const reLost = new RegExp(`(?<![\\u05D0-\\u05EA\\u0591-\\u05BD\\u05BF-\\u05C7])(${P}+)((?:${H})+)`, 'g');
+    texts = texts.map((t) => t
+      .replace(reJunk, (all, a, junk, pts, b) => {
+        const A = bare(a);
+        const B = bare(b);
+        const whole = [A + B].concat([...'אבגדהוזחטיכלמנסעפצקרשת'].map((c) => A + c + B)).map((w) => [w, n(w)]).sort((x, y) => y[1] - x[1])[0];
+        const name = NAME_PREFIX.test(A) ? lost(B) : null;
+        if (name) return note('mark', all, A + name);
+        if (whole[1] >= 2) return note('mark', all, whole[0]);
+        return NAME_PREFIX.test(A) && n(B) >= 3 ? note('mark', all, A + b) : all;
+      })
+      .replace(reLost, (all, pts, rest) => note('lost', all, lost(bare(rest)) || rest))
+      .replace(new RegExp(`(^|[^\\u05D0-\\u05EA\\u0591-\\u05BD\\u05BF-\\u05C7])${P}+`, 'g'), '$1'));
+    scan();
+
+    // --- names
+    const names = [];
+    for (const [k, e] of count) if (e.n >= 10 && k.replace(/'/g, '').length >= 5 && isName(e, 0.25) &&
+      !/(?:ים|ות)$/.test(k) && ![1, 2, 3].some((c) => NAME_PREFIX.test(k.slice(0, c)) && k.length - c >= 4 && n(k.slice(c)) >= 1)) names.push(k); // (not a common noun, nor a name with a prefix)
+    const near = (a, b, max) => { // edit distance, up to max
+      if (Math.abs(a.length - b.length) > max) return max + 1;
+      let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+      for (let i = 1; i <= a.length; i++) {
+        const row = [i];
+        for (let j = 1; j <= b.length; j++) row.push(Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)));
+        prev = row;
+      }
+      return prev[b.length];
+    };
+    const fixes = new Map();
+    for (const [k, e] of count) {
+      if (k.length < 4) continue;
+      let best = null;
+      // a shuruk read as ג or נ
+      for (let i = 1; i < k.length - 1; i++) {
+        if (k[i] !== 'ג' && k[i] !== 'נ') continue;
+        const v = `${k.slice(0, i)}ו${k.slice(i + 1)}`;
+        for (let c = 0; c <= 3; c++) {
+          if (!NAME_PREFIX.test(k.slice(0, c)) || i <= c) continue;
+          const x = count.get(v.slice(c));
+          if (x && v.slice(c).length >= 4 && x.n >= 10 && isName(x, /'/.test(k) ? 0.1 : 0.2) && x.n > n(k.slice(c)) && e.n < x.n &&
+            (x.n >= 50 || k.length - c > 4 || e.pointed) && (!best || x.n > best[1])) best = [v, x.n, 'shuruk'];
+        }
+      }
+      // only foreign names end in a plain פ (סנייפ): the word read with ם there is the name
+      if (!best && /[םף]$/.test(k)) {
+        const v = `${k.slice(0, -1)}פ`;
+        for (let c = 0; c <= 3; c++) if (!best && NAME_PREFIX.test(k.slice(0, c)) && k.length - c >= 4 && n(v.slice(c)) >= 20 && n(v.slice(c)) >= 8 * e.n) best = [v, n(v.slice(c)), 'final'];
+      }
+      // one wrong, missing or extra letter in a name (two in a long name)
+      // (a common word is seldom pointed: a word without points must be closer to the name to be a misreading of it)
+      const known = [1, 2, 3].some((c) => NAME_PREFIX.test(k.slice(0, c)) && n(k.slice(c)) >= 2);
+      if (!best && e.n <= 3 && !known) {
+        for (const name of names) {
+          const x = n(name);
+          if (e.n * 10 > x) continue;
+          for (let c = 0; c <= 3 && c < k.length - 3; c++) {
+            if (!NAME_PREFIX.test(k.slice(0, c))) continue;
+            const w = k.slice(c);
+            const max = name.length >= 7 && e.pointed ? 2 : e.pointed || name.length >= 7 ? 1 : 0;
+            // a longer word that only adds an ending or a beginning to the name is another form of it
+            if (w.includes(name) || (w.length < name.length - 1)) continue;
+            const d = near(w, name, max);
+            if (d > max || d === 0) continue;
+            const score = x / (1 + d * d * 20) / (1 + c);
+            if (!best || score > best[1]) best = [k.slice(0, c) + name, score, 'name'];
+          }
+        }
+      }
+      if (best) fixes.set(k, best);
+    }
+    texts = texts.map((t) => t.replace(HEB_WORD, (w) => { const f = fixes.get(bare(w)); return f ? note(f[2], w, f[0]) : w; }));
+
+    // --- a maqaf read as a letter
+    scan();
+    const joins = new Map();
+    const heads = new Map(); // words the book joins to many others (בלתי-, בני-, חסר-)
+    for (const q of pairs.keys()) { const h = q.split('-')[0]; heads.set(h, (heads.get(h) || 0) + 1); }
+    for (const [k, e] of count) {
+      if (k.length < 5) continue;
+      let best = null;
+      for (let i = 2; i < k.length - 2; i++) {
+        if (!/[דךרןץיז]/.test(k[i])) continue;
+        const a = k.slice(0, i);
+        const b = k.slice(i + 1);
+        const joined = pairs.get(`${a}-${b}`) || 0;
+        if (joined >= 2 && joined * 3 >= e.n && (!best || joined * 100 > best[1])) best = [`${a}-${b}`, joined * 100];
+        else if (/[דך]/.test(k[i]) && e.n <= 1 && a.length >= 3 && b.length >= 3 && heads.get(a) >= 3 && n(b) >= 1 && (!best || 50 > best[1])) best = [`${a}-${b}`, 50];
+        else if (/[דך]/.test(k[i]) && e.n <= 1 && a.length >= 2 && b.length >= 3 && n(a) >= 5 && n(b) >= 5 && a.length + b.length >= 6 && (!best || Math.min(n(a), n(b)) > best[1])) best = [`${a}-${b}`, Math.min(n(a), n(b))];
+      }
+      if (best) joins.set(k, best[0]);
+    }
+    texts = texts.map((t) => t.replace(HEB_WORD, (w) => { const f = joins.get(bare(w)); return f ? note('maqaf', w, f) : w; }));
+
+    // a geresh read as a hyphen (ג-יני, הג-ינס)
+    texts = texts.map((t) => t.replace(/(?<![\u05D0-\u05EA'-])([\u05D0-\u05EA]{0,3}[גזצת])[-\u05BE]([\u05D0-\u05EA]{2,})/g, (all, a, b) => (n(`${a}'${b}`) + n(`${a.slice(-1)}'${b}`) > (pairs.get(`${a}-${b}`) || 0) && a.length <= 3 ? note('geresh', all, `${a}'${b}`) : all)));
+
+    // --- a lost first letter without a trace: the book has the longer word next to the same neighbour many times
+    // ("ביע האש" among many "גביע האש")
+    scan();
+    const next = new Map();
+    const bigram = (a, b) => next.get(`${a} ${b}`) || 0;
+    for (const t of texts) { const ws = bare(t).split(/\s+/); for (let i = 0; i + 1 < ws.length; i++) { const q = `${core(ws[i])} ${core(ws[i + 1])}`; next.set(q, (next.get(q) || 0) + 1); } }
+    texts = texts.map((t) => {
+      const ws = t.split(' ');
+      let hit = false;
+      ws.forEach((w, i) => {
+        const k = bare(w).replace(/^["'(]+|["'.,!?:;)]+$/g, '');
+        if (!/^[\u05D0-\u05EA]{3,}$/.test(k) || n(k) > 2 || n(k) < 1) return;
+        const a = i ? core(bare(ws[i - 1])) : '';
+        const b = i + 1 < ws.length ? core(bare(ws[i + 1])) : '';
+        let best = null;
+        for (const c of 'אגדזחטינסעפצקרת') { // (not a letter that is a word of its own there: ה, ל, ב...)
+          const v = c + k;
+          if (n(v) < 10 * n(k)) continue;
+          const m = Math.max(a.length >= 2 ? bigram(a, v) : 0, b.length >= 2 ? bigram(v, b) : 0);
+          if (m >= 4 && (!best || m > best[1])) best = [v, m];
+        }
+        if (best) { ws[i] = w.replace(/[\u05D0-\u05EA]/, (c) => best[0][0] + c); note('first', w + (b ? ` ${b}` : ''), ws[i]); hit = true; }
+      });
+      return hit ? ws.join(' ') : t;
+    });
+
+    // --- niqqud
+    scan();
+    const pointing = new Map();
+    for (const [k, e] of count) {
+      if (e.pointed < 3) continue;
+      const [top, c] = [...e.forms].sort((a, b) => b[1] - a[1])[0];
+      pointing.set(k, c >= e.pointed * 0.6 ? top : k);
+    }
+    return texts.map((t) => t
+      .replace(HEB_WORD, (w) => { const k = bare(w); return w !== k && pointing.has(k) ? pointing.get(k) : w; })
+      .replace(/([\u05D0-\u05EA\u0591-\u05C7"'\u201D.]) +(?=[!?]+(?:["'\u201D\s]|$))/g, '$1')
+      .replace(/(?<=[\u05D0-\u05EA\u0591-\u05C7])(?:\.\.,|\.,\.|,\.\.)(?:["'*]*["*]["'*]*)?/g, (x) => (/["*]/.test(x) ? '..."' : '...'))
+      // one kind of maqaf all through the book
+      .replace(/(?<=[\u05D0-\u05EA][\u0591-\u05BD\u05BF-\u05C7]*'?)-(?=[\u05D0-\u05EA])/g, '\u05BE'));
   }
 
   // Punctuation that OCR reads as Hebrew letters or digits (checked against the book's own words):
@@ -881,5 +1073,5 @@
     };
   }
 
-  global.PdfStructure = { buildBook, DEFAULTS };
+  global.PdfStructure = { buildBook, repairWords, DEFAULTS };
 })(typeof window !== 'undefined' ? window : globalThis);
