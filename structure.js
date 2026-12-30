@@ -27,7 +27,7 @@
   function buildBook(doc, options) {
     const o = Object.assign({}, DEFAULTS, options);
     const pages = doc.pages;
-    if (pages.some((p) => p.ocr || p.hiddenTextLayer)) correctOcr(pages, o.ocrCorrect, o.contextCorrect);
+    if (pages.some((p) => p.ocr || p.hiddenTextLayer)) correctOcr(pages, o.ocrCorrect, o.contextCorrect, o.lexicon);
     normalizeOcrSizes(pages);
     // how often each word occurs in the book (for joining words split at a line end)
     const wordFreq = new Map();
@@ -340,6 +340,7 @@
     }
 
     fixChapterHeadings(merged);
+    if (drop.diag) fixTitlesByHeaders(merged, drop.diag.cands.filter((c) => c.zone === 'top' && c.reason && drop.has(c.l)));
     const book = splitChapters(merged, doc, o);
     // no title in the file: a scanned book usually prints it as the running header of every other page
     if (!doc.title && drop.diag && drop.diag.runningTitle) book.title = drop.diag.runningTitle;
@@ -381,6 +382,9 @@
     pages.forEach((p, pi) => {
       const ls = [...p.lines].sort((a, b) => a.top - b.top);
       if (!ls.length) return;
+      // the page's own line spacing: a paragraph's last word at the bottom of a page stands no further than that
+      const gaps = ls.slice(1).map((l, i) => l.top - ls[i].bottom).sort((a, b) => a - b);
+      const usual = gaps.length >= 8 ? gaps[gaps.length >> 1] : 0;
       const add = (l, zone, neighbour) => {
         const gap = neighbour ? (zone === 'top' ? neighbour.top - l.bottom : l.top - neighbour.bottom) : 99;
         cands.push({
@@ -388,7 +392,7 @@
           nums: (l.text.match(/\d{1,4}/g) || []).map(Number),
           short: l.text.length < 90,
           small: l.size <= bodySize * 1.1,
-          apart: gap > Math.min(l.size, neighbour ? neighbour.size : l.size) * 0.9,
+          apart: gap > Math.max(Math.min(l.size, neighbour ? neighbour.size : l.size) * 0.9, usual * 1.4),
         });
       };
       // rows: lines that share a vertical band (a header is often read as several pieces: number, slash, title)
@@ -546,7 +550,7 @@
     return out;
   }
 
-  function correctOcr(pages, enabled, useContext) {
+  function correctOcr(pages, enabled, useContext, lexicon) {
     const lines = pages.flatMap((p) => p.lines);
     const fixable = (l) => l.ocr || l.ocrish;
     for (const l of lines) {
@@ -563,12 +567,14 @@
     if (!enabled) return;
     const keyOf = (w) => { const k = w.replace(NIQQUD, ''); return /[a-z]/i.test(k) && !/[א-ת]/.test(k) ? k.toLowerCase() : k; };
     const freq = new Map();
+    const pointed = new Map(); // times a word was read with niqqud
     const trusted = new Set(); // read with high confidence at least once (or from a real text layer): a real word
     for (const l of lines) {
       l.text.split(/\s+/).forEach((t, i) => {
         const k = keyOf(splitToken(t)[1]);
         if (k.length < 2) return;
         freq.set(k, (freq.get(k) || 0) + 1);
+        if (/[\u05B0-\u05BC]/.test(t)) pointed.set(k, (pointed.get(k) || 0) + 1);
         if (!fixable(l) || (l.wconf && l.wconf[i] >= 92)) trusted.add(k);
       });
     }
@@ -584,6 +590,15 @@
       }
     }
     const insertions = (w) => byDeletion.get(w) || [];
+    // A real word: in the word list (`lexicon`, a Set), or such a word or a common word of the book (a name) after
+    // prefixes. A rare real word (הבקעה, בחייך, סביבה) is not a misreading of the common word it resembles.
+    const isReal = (k) => {
+      if (lexicon && lexicon.has(k)) return true;
+      for (let c = 1; c <= 4 && k.length - c >= 3; c++) {
+        if (NAME_PREFIX.test(k.slice(0, c)) && ((lexicon && lexicon.has(k.slice(c))) || (freq.get(k.slice(c)) || 0) >= 8)) return true;
+      }
+      return false;
+    };
     for (const l of lines) {
       if (!fixable(l)) continue;
       const tokens = l.text.split(' ');
@@ -596,40 +611,52 @@
         if (i === tokens.length - 1 && /[\u05D0-\u05EA]{2,}[ךד7]$/.test(k) && (freq.get(fixFinals(k.slice(0, -1))) || 0) >= 2) return;
         const fk = freq.get(k) || 0;
         const conf = l.wconf && l.wconf[i] !== undefined ? l.wconf[i] : 70;
-        let fix = fixes.get(k);
+        const kind = `${k} ${word !== k} ${conf < 45 ? 0 : conf < 70 ? 1 : 2}`;
+        let fix = fixes.get(kind);
         if (fix === undefined) {
           fix = null;
           // near: one look-alike letter; far: two look-alike letters, or one letter missing / extra
           let best = null;
+          // (a book points its foreign names: a pointed word is not a misreading of a word that is hardly ever pointed)
+          const foreign = conf >= 70 && word !== k;
+          const real = isReal(k);
           const consider = (v, far) => {
             const c = freq.get(v) || 0;
+            if (foreign && (pointed.get(v) || 0) < c * 0.1) return;
+            if (real && k.endsWith(v)) return; // (the same word without its prefix)
             const ok = far ? c >= 8 && c >= 10 * fk && k.length >= 4 : c >= 3 && c >= 5 * fk;
             if (ok && (!best || c > best.count)) best = { to: v, count: c };
           };
           const near = variants(k);
           for (const v of near) consider(v, false);
+          // a real word is replaced only when OCR was unsure of it and one look-alike letter makes it a far more common one
+          if (real && best && (conf >= 70 || best.count < 20 * fk || (word !== k && (pointed.get(best.to) || 0) < best.count * 0.1))) best = null;
           // a final ד read as ך (עוך, משרך, דמבלדוך): only toward a word the book uses often
-          if (!best && /[\u05D0-\u05EA]{2,}ך$/.test(k)) {
+          if (!best && !real && /[\u05D0-\u05EA]{2,}ך$/.test(k)) {
             const v = k.slice(0, -1) + 'ד';
             const c = freq.get(v) || 0;
             if (c >= 10 && c >= 10 * fk) best = { to: v, count: c };
           }
-          if (!best && /[\u05D0-\u05EA]/.test(k)) {
+          if (!best && !real && /[\u05D0-\u05EA]/.test(k)) {
             if (k.length >= 5) for (const v1 of near) for (const v2 of variants(v1)) if (v2 !== k) consider(v2, true);
-            if (k.length >= 5) for (let j = 0; j < k.length; j++) consider(fixFinals(k.slice(0, j) + k.slice(j + 1)), true);
+            // An extra letter: one read twice, or any letter of a word OCR was very unsure of. (Mostly the longer word
+            // is right, another form of the shorter one: לחדרם, בדרכך. The first letter can be a prefix: לבגמן.)
+            if (k.length >= 5) {
+              for (let j = /^[ושהבלמכ]/.test(k) ? 1 : 0; j < k.length; j++) if (conf < 45 || k[j] === k[j - 1]) consider(fixFinals(k.slice(0, j) + k.slice(j + 1)), true);
+            }
             for (const v of insertions(k)) consider(v, true);
           }
           fix = best;
-          fixes.set(k, fix);
+          fixes.set(kind, fix);
         }
-        if (fix && (conf < 90 || fix.count >= 20 * fk)) {
+        if (fix && (conf < 90 || (fix.count >= 20 * fk && (pointed.get(fix.to) || 0) >= fix.count * 0.1))) {
           let to = fix.to;
           if (/^[A-Z]/.test(word)) to = to[0].toUpperCase() + to.slice(1);
           tokens[i] = pre + to + post;
           changed = true;
         }
       });
-      if (repairPunctuation(tokens, freq, keyOf)) changed = true;
+      if (repairPunctuation(tokens, freq, keyOf, isReal, l.wconf)) changed = true;
       if (changed) {
         l.text = tokens.join(' ').replace(/\s+/g, ' ').trim();
         l.runs = [Object.assign({}, l.runs[0], { text: l.text })];
@@ -722,6 +749,7 @@
     const fixes = new Map();
     for (const [k, e] of count) {
       if (k.length < 4) continue;
+      if (/'$/.test(k) && n(k.slice(0, -1)) >= 10) continue; // (a name and a closing quote mark)
       let best = null;
       // a shuruk read as ג or נ
       for (let i = 1; i < k.length - 1; i++) {
@@ -752,6 +780,8 @@
             const max = name.length >= 7 && e.pointed ? 2 : e.pointed || name.length >= 7 ? 1 : 0;
             // a longer word that only adds an ending or a beginning to the name is another form of it
             if (w.includes(name) || (w.length < name.length - 1)) continue;
+            // (nor is the name with another prefix: בקואפל, הקואפל)
+            if (/^[ושהבלמכ]/.test(name) && (w === name.slice(1) || (w.slice(1) === name.slice(1) && /^[ושהבלמכ]/.test(w)))) continue;
             const d = near(w, name, max);
             if (d > max || d === 0) continue;
             const score = x / (1 + d * d * 20) / (1 + c);
@@ -870,6 +900,11 @@
         next.orphanTitle = true;
       }
     }
+    // "פרק 21 )": a scan speck after the number
+    for (const b of blocks) {
+      const m = chapterHead(b) && b.ocr !== false && b.text.trim().match(/^(\S+\s+\d{1,3})\s+[^\p{L}\d\s]{1,2}$/u);
+      if (m) { b.text = m[1]; b.runs = [{ text: b.text }]; }
+    }
     const top = blocks.filter((b) => chapterHead(b) && b.level !== 99).map((b) => b.level);
     const lvl = top.length ? top.sort((a, b) => top.filter((x) => x === b).length - top.filter((x) => x === a).length)[0] : 1;
     for (const b of blocks) if (b.type === 'h' && b.level === 99) b.level = lvl;
@@ -908,6 +943,37 @@
       blocks.forEach((b, i) => { if (chapterHead(b) && b.text.trim().split(/\s+/)[0] === word) heads.push([b, i]); });
       fixChapterSeries(blocks, heads, chapterHead);
     }
+  }
+
+  // A chapter's title is printed once in display type, which OCR may misread ("ריורי אינקנטאטם"), and again at the
+  // top of every other page of the chapter: the spelling most of those pages agree on corrects its words (unless
+  // the text of the book knows the title's own spelling better).
+  function fixTitlesByHeaders(blocks, headers) {
+    const bare = (t) => t.replace(NIQQUD, '');
+    const clean = (t) => t.replace(/\d+/g, ' ').replace(/[^\p{L}\p{M}\s'"׳״\-\u05BE,.!?]+/gu, ' ').replace(/\s+/g, ' ').trim();
+    const plain = (t) => bare(t).replace(/[^\p{L}]/gu, '');
+    const heads = blocks.filter((b) => b.type === 'h' && !b.fromOutline);
+    const count = new Map();
+    for (const b of blocks) if (b.type === 'p') for (const w of b.text.split(/[\s\-\u05BE]+/)) { const k = plain(w); count.set(k, (count.get(k) || 0) + 1); }
+    const known = (w) => Math.min(...w.split(/[-\u05BE]/).map((x) => count.get(plain(x)) || 0));
+    heads.forEach((b, i) => {
+      const next = heads.slice(i + 1).find((h) => h.page > b.page);
+      const votes = new Map();
+      for (const c of headers) {
+        if (c.pi < b.page || (next && c.pi >= next.page) || !c.l.ocr) continue;
+        const t = clean(c.l.text);
+        if (plain(t).length >= 4) votes.set(bare(t), (votes.get(bare(t)) || 0) + 1);
+      }
+      const top = [...votes].filter(([t]) => similarity(plain(t), plain(b.text)) >= 0.7).sort((x, y) => y[1] - x[1])[0];
+      if (!top || top[1] < 3) return;
+      const was = b.text.trim().split(/\s+/);
+      const now = top[0].split(' ');
+      if (was.length !== now.length) return;
+      const text = was.map((w, k) => (plain(w) === plain(now[k]) ? w.replace(/(\p{L}\p{M}*)\d+$/u, '$1') : known(w) > known(now[k]) ? w : now[k])).join(' ');
+      if (text === b.text.trim()) return;
+      b.text = text;
+      b.runs = [{ text }];
+    });
   }
 
   function fixChapterSeries(blocks, heads, chapterHead) {
@@ -955,7 +1021,7 @@
     }
   }
 
-  function repairPunctuation(tokens, freq, keyOf) {
+  function repairPunctuation(tokens, freq, keyOf, isReal, conf) {
     const f = (w) => freq.get(keyOf(w)) || 0;
     let changed = false;
     for (let i = 0; i < tokens.length; i++) {
@@ -982,9 +1048,9 @@
       if (tokens[i] === '=' && i > 0 && i < tokens.length - 1) { tokens[i] = '\u2013'; changed = true; continue; }
       const t = tokens[i];
       // gershayim stands only before the last letter of an abbreviation (ד"ש, צה"ל): a quote mark (or a "*")
-      // with two or more letters on each side is a maqaf the OCR misread ("בית"הספר", "כל*כך")
-      let m = t.match(/^([^\u05D0-\u05EA]*)([\u05D0-\u05EA]{2,})(?:[-\u05BE]?["״”'*]|\*)([\u05D0-\u05EA]{2,})([^\u05D0-\u05EA]*)$/);
-      if (m && !/^["״”']/.test(m[4]) && !(/["״”']$/.test(m[1]) && m[4] === '')) {
+      // with two or more letters on each side is a maqaf the OCR misread ("בית"הספר", "כל*כך"); דו"חות is a word
+      let m = t.match(/^([^\u05D0-\u05EA]*)([\u05D0-\u05EA]{2,})["״”*]([\u05D0-\u05EA]{2,})([^\u05D0-\u05EA]*)$/) || t.match(/^([^\u05D0-\u05EA]*)([\u05D0-\u05EA]{2,})[-\u05BE]["״”'*]([\u05D0-\u05EA]{2,})([^\u05D0-\u05EA]*)$/);
+      if (m && !/דו"ח(?:ות|ים)/.test(t) && !/^["״”']/.test(m[4]) && !(/["״”']$/.test(m[1]) && m[4] === '')) {
         tokens[i] = f(m[2] + m[3]) >= 2 && f(m[2] + m[3]) > f(m[2]) ? `${m[1]}${m[2]}${m[3]}${m[4]}` : `${m[1]}${m[2]}\u05BE${m[3]}${m[4]}`;
         changed = true;
         continue;
@@ -1008,12 +1074,18 @@
         ].sort((x, y) => y[0] - x[0]);
         if (opts[0][0] >= 2) { tokens[i] = pre + fixFinals(opts[0][1]).replace(/[כמנפצ](?=\u05BE)/g, (c) => FINAL[c]) + post; changed = true; continue; }
       }
-      // an opening quote mark read as one or two yods ("יידובי?", "יילמה")
+      // an opening quote mark read as one or two yods ("יידובי?", "יילמה"), not a verb in the future ("יבואו", "ייפתח")
       m = t.replace(NIQQUD, '').match(/^(י{1,2})([\u05D0-\u05EA]{2,})([^\u05D0-\u05EA]*)$/);
-      if (m && f(m[1] + m[2]) <= 1 && ((m[1].length === 2 && f(m[2]) >= 2 && m[2].length >= 3) || (f(m[2]) >= 5 && f(m[2]) >= 5 * f(m[1] + m[2])))) {
+      if (m && f(m[1] + m[2]) <= 1 && !isReal(m[1] + m[2]) && !(conf && conf[i] >= 85) && ((m[1].length === 2 && f(m[2]) >= 2 && m[2].length >= 3) || (f(m[2]) >= 5 && f(m[2]) >= 5 * f(m[1] + m[2])))) {
         tokens[i] = t.replace(new RegExp(`^(?:י[\u0591-\u05C7]*){${m[1].length}}`), '"');
         changed = true;
         continue;
+      }
+      // the closing quote mark of a paragraph's last word read as 1 or 7 ("וות'רבי. 1"), and "!" with it (הפלפאף 11)
+      if (i > 0 && i === tokens.length - 1 && /^(?:1|7|11)$/.test(t) && !CHAPTER_WORD.test(tokens[i - 1])) {
+        const open = (tokens.join(' ').match(/["״”]/g) || []).length % 2 === 1;
+        const end = /[.!?]$/.test(tokens[i - 1]) ? '"' : /^["״”].*[\u05D0-\u05EA][\u0591-\u05C7]*$/.test(tokens[0]) && i <= 3 && open && t !== '7' ? '!"' : '';
+        if (end) { tokens[i - 1] += end; tokens[i] = ''; changed = true; continue; }
       }
       m = t.match(/^[37ז](["״”']?[.,]?)$/);
       if (m && i > 0 && !CHAPTER_WORD.test(tokens[i - 1]) && /[\u05D0-\u05EA]$/.test(tokens[i - 1]) && (m[1] || i === tokens.length - 1)) {

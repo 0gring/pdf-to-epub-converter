@@ -15,6 +15,7 @@
   const VOCAB_URL = `${BASE}models/dictabert-tiny/vocab.txt`;
   const CACHE = 'p2e-models-v1';
   const HEB = /[א-ת]/;
+  const NIQQUD = /[\u0591-\u05BD\u05BF-\u05C7]/g;
   const FINAL = { 'כ': 'ך', 'מ': 'ם', 'נ': 'ן', 'פ': 'ף', 'צ': 'ץ' };
   const UNFINAL = { 'ך': 'כ', 'ם': 'מ', 'ן': 'נ', 'ף': 'פ', 'ץ': 'צ' };
   const fixFinals = (w) => w.replace(/[ךםןףץ](?=.)/g, (c) => UNFINAL[c]).replace(/[כמנפצ]$/, (c) => FINAL[c]);
@@ -32,7 +33,8 @@
   const CONTEXT_WORDS = 10;
   const MAX_TOKENS = 64;
   const BATCH = 32;
-  const MARGIN = 1.0; // nats a candidate must win by
+  const OCR_WEIGHT = 1.5; // how much OCR's own evidence counts against the language model's
+  const MARGIN = 4; // nats a candidate must win by
 
   // ---------------------------------------------------------------------------------------------------------
   // Loading (model and vocabulary are cached in Cache Storage after the first download)
@@ -76,6 +78,18 @@
     });
   }
 
+  // The model's whole-word vocabulary (113,000 words in use) as a word list, without loading the model itself.
+  const wordsOf = (tokens) => new Set(tokens.filter((t) => !t.startsWith('##') && t.length > 1 && HEB.test(t)));
+  let listing = null;
+  function words() {
+    if (!listing) {
+      listing = loading ? loading.then((m) => m.tokenizer.words)
+        : fetchCached(VOCAB_URL, null, 'the vocabulary').then((b) => wordsOf(new TextDecoder().decode(b).split('\n')));
+      listing.catch(() => { listing = null; });
+    }
+    return listing;
+  }
+
   let loading = null;
   function load(onProgress) {
     if (!loading) {
@@ -104,7 +118,7 @@
       this.sep = this.vocab.get('[SEP]');
       this.pad = this.vocab.get('[PAD]');
       this.mask = this.vocab.get('[MASK]');
-      this.words = new Set(tokens.filter((t) => !t.startsWith('##') && t.length > 1 && HEB.test(t)));
+      this.words = wordsOf(tokens);
     }
 
     static isPunct(ch) {
@@ -168,8 +182,9 @@
   }
 
   // ---------------------------------------------------------------------------------------------------------
-  // Candidates for one OCR token. Returns null when there is nothing to decide.
-  function candidates(token, alts, conf, known) {
+  // Candidates for one OCR token. Returns null when there is nothing to decide. `other`: how the word was read when
+  // its line was read a second time, alone ({ text, conf }).
+  function candidates(token, alts, conf, known, other) {
     const m = token.match(/^([^א-ת]*)([א-ת]+)([^א-ת]*)$/);
     if (!m) return null;
     const [, pre, core, post] = m;
@@ -206,6 +221,8 @@
         add(fixFinals(chars.join('')), strong[a][2] + strong[b][2]);
       }
     }
+    const second = other && other.text.replace(NIQQUD, '').match(/^[^א-ת]*([א-ת]+)[^א-ת]*$/);
+    if (second && second[1] !== core) cands.set(second[1], Math.max(cands.get(second[1]) || -99, Math.log((other.conf + 10) / ((conf || 0) + 10))));
     if (cands.size < 2) return null;
     // keep the strongest few by OCR evidence
     const list = [...cands.entries()].sort((x, y) => (x[0] === core ? -1 : y[0] === core ? 1 : y[1] - x[1])).slice(0, 6);
@@ -233,7 +250,7 @@
     const words = [];
     for (const l of lines) {
       const toks = l.text.split(' ');
-      toks.forEach((t, i) => words.push({ line: l, i, text: t, alts: l.walts[i] || null, conf: l.wconf ? l.wconf[i] : 0 }));
+      toks.forEach((t, i) => words.push({ line: l, i, text: t, alts: l.walts[i] || null, conf: l.wconf ? l.wconf[i] : 0, other: l.wother ? l.wother[i] : null }));
     }
     const freq = new Map();
     for (const w of words) {
@@ -257,7 +274,7 @@
       const rows = [];
       for (let wi = from; wi < Math.min(words.length, from + SLICE); wi++) {
         const w = words[wi];
-        const c = candidates(w.text, w.alts, w.conf, known);
+        const c = candidates(w.text, w.alts, w.conf, known, w.other);
         if (!c) continue;
         const left = words.slice(Math.max(0, wi - CONTEXT_WORDS), wi).map((x) => x.text).join(' ');
         const right = words.slice(wi + 1, wi + 1 + CONTEXT_WORDS).map((x) => x.text).join(' ');
@@ -307,7 +324,7 @@
 
       // decide: language model score + OCR evidence; change only when clearly better
       for (const it of items) {
-        const total = (cand) => it.scores.get(cand) + it.c.cands.get(cand);
+        const total = (cand) => it.scores.get(cand) + OCR_WEIGHT * it.c.cands.get(cand);
         let best = it.c.core;
         for (const cand of it.c.cands.keys()) if (total(cand) > total(best)) best = cand;
         if (best === it.c.core || total(best) - total(it.c.core) <= MARGIN) continue;
@@ -322,5 +339,5 @@
     return { changed, checked };
   }
 
-  global.ContextCorrect = { load, correctPages, WordPiece, candidates, MODEL_URL };
+  global.ContextCorrect = { load, words, correctPages, WordPiece, candidates, MODEL_URL };
 })(typeof window !== 'undefined' ? window : globalThis);
