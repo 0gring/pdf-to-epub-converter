@@ -13,6 +13,7 @@ and speed; the weights are 8-bit integers, as in the standard download. License:
   through a scanner app's contrast.
 - **Real lines** (about 5,400, each used three times, twice with extra blur and noise) from photographed book pages.
   Their text was not typed in: it is where several models agreed on every word. Lines they disagreed on were left out.
+  All of them come from one book; the pages the converter is measured on were kept out.
   The models did not agree on niqqud, so the points of the names were set by hand from the printed page.
 
 Points (niqqud) outside the model's character set (holam, tsere, qubuts, shin dots) are printed in the training lines

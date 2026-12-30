@@ -1317,6 +1317,15 @@
     return c;
   }
 
+  // In a Hebrew line the picture of an opening bracket is that of an English closing one, and OCR mixes the two up:
+  // before a word a bracket opens, after it (and its punctuation) it closes.
+  function turnBrackets(word) {
+    if (!/[()]/.test(word) || !/[\u05D0-\u05EA]/.test(word)) return word;
+    return word
+      .replace(/^(["']?)[()]{1,2}(?=["']?[\u05D0-\u05EA])/, '$1(')
+      .replace(/(?<=[\u05D0-\u05EA\u0591-\u05C7.,!?"'…-])[()]{1,2}(?=[.,;:!?"'…]*$)/, ')');
+  }
+
   // Only alternatives of some weight are ever used (context-correct.js ignores those under 12): keep just those,
   // and nothing for a word that has none. On a long book this saves hundreds of MB.
   function compactAlts(alts) {
@@ -1443,6 +1452,7 @@
       let confSum = 0;
       let confChars = 0;
       for (const seg of ordered) {
+        for (const w of seg.words) w.text = turnBrackets(w.text);
         const text = seg.words.map((w) => w.text).join(' ').replace(/\s+/g, ' ');
         const conf = seg.words.reduce((sum, w) => sum + w.conf * w.text.length, 0) / Math.max(1, text.length);
         // specks and smudges come back as low-confidence lines without real words
@@ -1786,6 +1796,7 @@
     // connected regions (8-neighbour, bridging 1-cell gaps)
     const seen = new Uint8Array(gw * gh);
     const boxes = [];
+    const pieces = []; // smaller regions
     for (let start = 0; start < ink.length; start++) {
       if (!ink[start] || seen[start]) continue;
       const stack = [start];
@@ -1817,13 +1828,32 @@
       const w = (x1 - x0 + 1) * cell / scale;
       const h = (y1 - y0 + 1) * cell / scale;
       const density = cells / ((x1 - x0 + 1) * (y1 - y0 + 1));
-      if (w >= 40 && h >= 30 && w * h >= 2500 && density >= 0.35) {
+      // a narrow piece at the very edge of the page is the table or the next page showing beside the paper
+      const margin = (x0 === 0 || y0 === 0 || x1 >= gw - 2 || y1 >= gh - 2) && (w * scale < W * 0.12 || h * scale < H * 0.08);
+      if (w >= 40 && h >= 30 && w * h >= 2500 && density >= 0.35 && !margin) {
         boxes.push({
           left: Math.max(0, (x0 * cell) / scale),
           top: Math.max(0, (y0 * cell) / scale),
           right: Math.min(W, (x1 + 1) * cell) / scale,
           bottom: Math.min(H, (y1 + 1) * cell) / scale,
         });
+      } else if (cells >= 6 && !margin) pieces.push({ left: x0 * cell / scale, top: y0 * cell / scale, right: (x1 + 1) * cell / scale, bottom: (y1 + 1) * cell / scale });
+    }
+    // a faint drawing falls apart into pieces: the picture is everything drawn between the text above it and the
+    // text below it, within the width of the text
+    const left = Math.min(...textLines.map((l) => l.left));
+    const right = Math.max(...textLines.map((l) => l.right));
+    for (const b of boxes) {
+      const above = Math.max(0, ...textLines.filter((l) => l.bottom <= b.top + 2).map((l) => l.bottom));
+      const below = Math.min(H / scale, ...textLines.filter((l) => l.top >= b.bottom - 2).map((l) => l.top));
+      const inBand = (q) => q.top >= above && q.bottom <= below;
+      if (!above || below >= H / scale || boxes.some((q) => q !== b && inBand(q))) continue;
+      for (const q of pieces) {
+        if (!inBand(q) || q.left < left || q.right > right) continue;
+        b.left = Math.min(b.left, q.left);
+        b.top = Math.min(b.top, q.top);
+        b.right = Math.max(b.right, q.right);
+        b.bottom = Math.max(b.bottom, q.bottom);
       }
     }
     return boxes;

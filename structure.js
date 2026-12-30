@@ -383,8 +383,9 @@
       const ls = [...p.lines].sort((a, b) => a.top - b.top);
       if (!ls.length) return;
       // the page's own line spacing: a paragraph's last word at the bottom of a page stands no further than that
-      const gaps = ls.slice(1).map((l, i) => l.top - ls[i].bottom).sort((a, b) => a - b);
-      const usual = gaps.length >= 8 ? gaps[gaps.length >> 1] : 0;
+      const median = (a) => (a.length >= 8 ? a.sort((x, y) => x - y)[a.length >> 1] : 0);
+      const usual = median(ls.slice(1).map((l, i) => l.top - ls[i].bottom));
+      const step = median(ls.slice(1).map((l, i) => l.top - ls[i].top)); // (top to top: letters below the line do not count)
       const add = (l, zone, neighbour) => {
         const gap = neighbour ? (zone === 'top' ? neighbour.top - l.bottom : l.top - neighbour.bottom) : 99;
         cands.push({
@@ -392,7 +393,8 @@
           nums: (l.text.match(/\d{1,4}/g) || []).map(Number),
           short: l.text.length < 90,
           small: l.size <= bodySize * 1.1,
-          apart: gap > Math.max(Math.min(l.size, neighbour ? neighbour.size : l.size) * 0.9, usual * 1.4),
+          apart: gap > Math.max(Math.min(l.size, neighbour ? neighbour.size : l.size) * 0.9, usual * 1.4) &&
+            (zone === 'top' || !neighbour || l.top - neighbour.top > step * 1.3),
         });
       };
       // rows: lines that share a vertical band (a header is often read as several pieces: number, slash, title)
@@ -878,6 +880,7 @@
       .replace(HEB_WORD, pointed)
       .replace(/([\u05D0-\u05EA\u0591-\u05C7"'\u201D.]) +(?=[!?]+(?:["'\u201D\s]|$))/g, '$1')
       .replace(/(?<=[\u05D0-\u05EA\u0591-\u05C7])(?:\.\.,|\.,\.|,\.\.)(?:["'*]*["*]["'*]*)?/g, (x) => (/["*]/.test(x) ? '..."' : '...'))
+      .replace(/(^|\s)[()](?=\s|$)/g, '$1') // (a bracket standing alone is a speck)
       // one kind of maqaf all through the book
       .replace(/(?<=[\u05D0-\u05EA][\u0591-\u05BD\u05BF-\u05C7]*'?)-(?=[\u05D0-\u05EA])/g, '\u05BE'));
   }
