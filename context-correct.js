@@ -258,6 +258,25 @@
       if (k) freq.set(k, (freq.get(k) || 0) + 1);
     }
     const known = (w) => tokenizer.words.has(w) || (freq.get(w) || 0) >= 2;
+    // The book's own evidence that a word was read right, which outweighs a language model that has not read it: a
+    // word the book uses again and again while the candidate is nowhere in it (פדמה, not פרמה), or the same two
+    // words next to each other elsewhere, never with the candidate (ואדון וויזלי, not וארון וויזלי); and a dot
+    // printed in a final ה (צירהּ), which is there to tell it from other words.
+    const letters = (t) => t.replace(/[^א-ת]/g, '');
+    const pairs = new Map();
+    for (let i = 1; i < words.length; i++) {
+      const q = `${letters(words[i - 1].text)} ${letters(words[i].text)}`;
+      pairs.set(q, (pairs.get(q) || 0) + 1);
+    }
+    const pair = (a, b) => (a.length > 1 && b.length > 1 && pairs.get(`${a} ${b}`)) || 0;
+    const own = (wi, word, cand) => {
+      if (/ה\u05BC/.test(words[wi].text)) return true;
+      const n = freq.get(word) || 0;
+      if (n >= 3 && !freq.get(cand)) return true;
+      const a = wi ? letters(words[wi - 1].text) : '';
+      const b = wi + 1 < words.length ? letters(words[wi + 1].text) : '';
+      return n >= 3 && pair(a, word) + pair(word, b) >= 4 && !pair(a, cand) && !pair(cand, b);
+    };
 
     // Work through the book a slice at a time (a few thousand words, ~10 pages): a long book never holds all
     // its jobs in memory at once, the page stays responsive and the progress moves steadily.
@@ -280,7 +299,7 @@
         const right = words.slice(wi + 1, wi + 1 + CONTEXT_WORDS).map((x) => x.text).join(' ');
         const leftIds = tokenizer.encode(left);
         const rightIds = tokenizer.encode(right);
-        const item = { w, c, scores: new Map() };
+        const item = { w, wi, c, scores: new Map() };
         items.push(item);
         for (const cand of c.cands.keys()) {
           const mid = tokenizer.encode(cand);
@@ -327,7 +346,7 @@
         const total = (cand) => it.scores.get(cand) + OCR_WEIGHT * it.c.cands.get(cand);
         let best = it.c.core;
         for (const cand of it.c.cands.keys()) if (total(cand) > total(best)) best = cand;
-        if (best === it.c.core || total(best) - total(it.c.core) <= MARGIN) continue;
+        if (best === it.c.core || total(best) - total(it.c.core) <= MARGIN || own(it.wi, it.c.core, best)) continue;
         const l = it.w.line;
         if (!edits.has(l)) edits.set(l, l.text.split(' '));
         edits.get(l)[it.w.i] = it.c.pre + best + it.c.post;

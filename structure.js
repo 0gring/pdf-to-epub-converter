@@ -343,7 +343,7 @@
     if (drop.diag) fixTitlesByHeaders(merged, drop.diag.cands.filter((c) => c.zone === 'top' && c.reason && drop.has(c.l)));
     const book = splitChapters(merged, doc, o);
     // no title in the file: a scanned book usually prints it as the running header of every other page
-    if (!doc.title && drop.diag && drop.diag.runningTitle) book.title = drop.diag.runningTitle;
+    if (!doc.title && drop.diag && drop.diag.runningTitle) book.title = drop.diag.runningTitle.replace(POINTS, ''); // (plain letters: to search and sort by)
     book.headerDiag = drop.diag || null; // what the header/footer detector saw (diagnostic report)
     return book;
   }
@@ -611,20 +611,22 @@
         if (i === tokens.length - 1 && /[\u05D0-\u05EA]{2,}[ךד7]$/.test(k) && (freq.get(fixFinals(k.slice(0, -1))) || 0) >= 2) return;
         const fk = freq.get(k) || 0;
         const conf = l.wconf && l.wconf[i] !== undefined ? l.wconf[i] : 70;
-        const kind = `${k} ${word !== k} ${conf < 45 ? 0 : conf < 70 ? 1 : 2}`;
+        const kind = `${k} ${word !== k} ${conf < 45 ? 0 : conf < 70 ? 1 : conf < 85 ? 2 : 3}`;
         let fix = fixes.get(kind);
         if (fix === undefined) {
           fix = null;
           // near: one look-alike letter; far: two look-alike letters, or one letter missing / extra
           let best = null;
-          // (a book points its foreign names: a pointed word is not a misreading of a word that is hardly ever pointed)
-          const foreign = conf >= 70 && word !== k;
+          // (a book points its names, and words it wants read in one way: a pointed word is not a misreading of a word
+          // that is hardly ever pointed)
+          const foreign = word !== k;
           const real = isReal(k);
           const consider = (v, far) => {
             const c = freq.get(v) || 0;
             if (foreign && (pointed.get(v) || 0) < c * 0.1) return;
             if (real && k.endsWith(v)) return; // (the same word without its prefix)
-            const ok = far ? c >= 8 && c >= 10 * fk && k.length >= 4 : c >= 3 && c >= 5 * fk;
+            if (v.length === k.length + 1 && ((/^[ושהבלמכ]/.test(v) && v.endsWith(k)) || (k.endsWith('י') && v === `${k}ם`))) return; // (nor with one; מוגלגי, מוגלגים)
+            const ok = far ? c >= 8 && c >= 10 * fk && k.length >= 4 : c >= 3 && c >= (conf >= 85 ? 10 : 5) * fk;
             if (ok && (!best || c > best.count)) best = { to: v, count: c };
           };
           const near = variants(k);
@@ -782,6 +784,7 @@
             if (w.includes(name) || (w.length < name.length - 1)) continue;
             // (nor is the name with another prefix: בקואפל, הקואפל)
             if (/^[ושהבלמכ]/.test(name) && (w === name.slice(1) || (w.slice(1) === name.slice(1) && /^[ושהבלמכ]/.test(w)))) continue;
+            if (name[0] === 'ה' && (w[0] === 'א' || w.includes(`א${name.slice(1, 4)}`))) continue; // (a foreign accent, spelled out: אוגוורטס, ארמיוני)
             const d = near(w, name, max);
             if (d > max || d === 0) continue;
             const score = x / (1 + d * d * 20) / (1 + c);
@@ -845,14 +848,34 @@
 
     // --- niqqud
     scan();
-    const pointing = new Map();
+    const pointing = new Map(); // word -> the way the book points it (or the bare word, when that cannot be told)
+    const always = new Set(); // words the book nearly always points: names
+    const clusters = (w) => w.match(/[\u05D0-\u05EA'][\u0591-\u05BD\u05BF-\u05C7]*/g) || [];
     for (const [k, e] of count) {
       if (e.pointed < 3) continue;
       const [top, c] = [...e.forms].sort((a, b) => b[1] - a[1])[0];
-      pointing.set(k, c >= e.pointed * 0.6 ? top : k);
+      let form = top;
+      if (c < e.pointed * 0.6) { // no reading of the whole word prevails: letter by letter
+        const at = [];
+        const forms = [...e.forms];
+        if (e.pointed >= e.n * 0.5) forms.push([k, e.n - e.pointed]); // (a name: read without its points there)
+        for (const [w, m] of forms) clusters(w).forEach((x, i) => { at[i] = at[i] || new Map(); at[i].set(x, (at[i].get(x) || 0) + m); });
+        const best = at.map((m) => { const [a, b] = [...m].sort((p, q) => q[1] - p[1]); return b && a[1] < b[1] * 1.5 ? null : a[0]; });
+        form = best.includes(null) ? k : best.join('');
+      }
+      pointing.set(k, form);
+      if (form !== k && e.n >= 5 && e.pointed >= e.n * 0.7) always.add(k);
     }
+    const pointed = (w) => {
+      const k = bare(w);
+      for (let c = 1; c <= 3 && k.length - c >= 3; c++) { // (a rarer form of a name with a prefix: ולסדריק)
+        const rest = k.slice(c);
+        if (NAME_PREFIX.test(k.slice(0, c)) && always.has(rest) && n(rest) > n(k) * 2) return k.slice(0, c) + pointing.get(rest);
+      }
+      return always.has(k) || (w !== k && pointing.has(k)) ? pointing.get(k) : w;
+    };
     return texts.map((t) => t
-      .replace(HEB_WORD, (w) => { const k = bare(w); return w !== k && pointing.has(k) ? pointing.get(k) : w; })
+      .replace(HEB_WORD, pointed)
       .replace(/([\u05D0-\u05EA\u0591-\u05C7"'\u201D.]) +(?=[!?]+(?:["'\u201D\s]|$))/g, '$1')
       .replace(/(?<=[\u05D0-\u05EA\u0591-\u05C7])(?:\.\.,|\.,\.|,\.\.)(?:["'*]*["*]["'*]*)?/g, (x) => (/["*]/.test(x) ? '..."' : '...'))
       // one kind of maqaf all through the book

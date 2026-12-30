@@ -11,8 +11,9 @@ and speed; the weights are 8-bit integers, as in the standard download. License:
   dialogue, dashes and ellipses, pointed foreign names in unpointed text (מוּדי, סִיריוּס), words in slanted type.
   Each line is then "photographed": narrowed towards the spine, bent, blurred, made noisy, compressed, and put
   through a scanner app's contrast.
-- **Real lines** (about 6,300, each used three times, twice with extra blur and noise) from photographed book pages.
+- **Real lines** (about 5,400, each used three times, twice with extra blur and noise) from photographed book pages.
   Their text was not typed in: it is where several models agreed on every word. Lines they disagreed on were left out.
+  The models did not agree on niqqud, so the points of the names were set by hand from the printed page.
 
 Points (niqqud) outside the model's character set (holam, tsere, qubuts, shin dots) are printed in the training lines
 but left out of their text, so וֹ reads as ו.

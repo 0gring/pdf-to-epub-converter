@@ -60,7 +60,8 @@ Scanned pages have no text layer, only a picture of the page. The converter read
   considered (Tesseract's per-letter alternatives) and, for unsure words, look-alike letters. Only real words are
   candidates. A Hebrew language model ([DictaBERT-tiny](https://huggingface.co/dicta-il/dictabert-tiny) by DICTA,
   CC BY 4.0) scores how well each candidate fits the sentence, and a word changes only when a candidate is clearly
-  better on the model and the OCR evidence together.
+  better on the model and the OCR evidence together. The book itself has the last word: a word it uses again and
+  again, or next to the same neighbour elsewhere, is not replaced by one it never uses.
   - It runs locally (ONNX Runtime Web). The model (85 MB) downloads once and is cached by the browser.
   - It adds a few minutes for a 350-page book on a computer. Switch it off with *Fix words from their context*.
 - **Book dictionary:** OCR mixes up look-alike letters at random places (Hebrew ו/נ, ב/כ, ח/ת, ד/ר, נ/ג; Latin
