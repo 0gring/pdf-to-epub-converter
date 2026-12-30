@@ -163,6 +163,9 @@
 
     const flush = () => { if (para) { blocks.push(finishParagraph(para)); para = null; } };
 
+    // a real word (בינך, שתוך), or one OCR had no doubt about
+    const surelyRead = (l, word) => (o.lexicon && o.lexicon.has(word.replace(/[^\u05D0-\u05EA]/g, ''))) || (l.wconf && l.wconf[l.wconf.length - 1] >= 85);
+
     function finishParagraph(pr) {
       const runs = [];
       pr.lines.forEach((l, i) => {
@@ -176,7 +179,7 @@
             // Hebrew words joined by a maqaf (בית־הספר) split at the line end: keep the maqaf, no space
             prev.text = `${prev.text.slice(0, -1)}\u05BE`;
           } else if (o.joinHyphens && prev && startsHebrew && (pr.lines[i - 1].ocr || pr.lines[i - 1].ocrish) &&
-              /[\u05D0-\u05EA]{2,}[ךד7]$/.test(lastWord) && (wordFreq.get(fixFinals(lastWord.slice(0, -1))) || 0) >= 2 && (wordFreq.get(lastWord) || 0) <= 1) {
+              /[\u05D0-\u05EA]{2,}[ךד7]$/.test(lastWord) && (wordFreq.get(fixFinals(lastWord.slice(0, -1))) || 0) >= 2 && (wordFreq.get(lastWord) || 0) <= 1 && !surelyRead(pr.lines[i - 1], lastWord)) {
             // OCR read a line-end maqaf as ך, ד or 7 (מכסה־ -> מכסהך, גס־ -> גסד): the word without it is a word of the book
             prev.text = `${prev.text.slice(0, -1)}\u05BE`;
           } else if (o.joinHyphens && prev && startsHebrew && (pr.lines[i - 1].ocr || pr.lines[i - 1].ocrish) && /[\u05D0-\u05EA]["״]$/.test(prev.text) &&
