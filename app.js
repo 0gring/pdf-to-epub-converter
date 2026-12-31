@@ -8,7 +8,7 @@
   const R = window.EpubReader;
   const MM = R.MM;
   const STORE_KEY = 'pdf-to-epub-settings';
-  const VERSION = '2026-12-26a'; // shown in the panel, so it is clear which version ran
+  const VERSION = '2026-12-30a'; // shown in the panel, so it is clear which version ran
 
   let extracted = null; // raw lines/pictures from the PDF (kept so conversion options re-run instantly)
   let structured = null; // book structure for the EPUB
@@ -198,11 +198,11 @@
     if (source === 'epub') {
       const title = $('title').value.trim() || epubAn.title;
       const author = $('author').value.trim();
-      const r = await EpubEnhance.buildEnhanced(epubAn, epubOcrPages, settings, {}, { title, author });
+      const r = await EpubEnhance.buildEnhanced(epubAn, epubOcrPages, buildOptions(), {}, { title, author });
       epub = r.epub;
       structured = { title, author, enhance: r.stats, stats: null };
     } else {
-      structured = PdfStructure.buildBook(extracted, settings);
+      structured = PdfStructure.buildBook(extracted, buildOptions());
       if ($('title').value.trim()) structured.title = $('title').value.trim();
       if ($('author').value.trim()) structured.author = $('author').value.trim();
       epub = await EpubBuild.buildEpub(structured, {}, { includeCover: settings.includeCover });
@@ -393,6 +393,8 @@
   }
 
   let contextInfo = null; // { changed, checked } from the context model, or { error }
+  let lexicon = null; // Hebrew words (a Set): real words the OCR spelling fixes leave alone
+  const buildOptions = () => Object.assign({}, settings, { lexicon });
   let pdfData = null;
   let pdfPassword;
   let source = 'pdf'; // 'pdf' = convert a PDF; 'epub' = enhance an existing EPUB
@@ -447,8 +449,9 @@
 
   // Hebrew language model: checks OCR words that OCR was unsure about against their sentence (once per reading).
   async function runContext(pages, run) {
-    if (!settings.contextCorrect || !pages || !pages.some((p) => p.ocr)) return;
-    if (!settings.ocrLangs.split('+').includes('heb')) return;
+    if (!pages || !pages.some((p) => p.ocr) || !settings.ocrLangs.split('+').includes('heb')) return;
+    if (!lexicon) { try { lexicon = await ContextCorrect.words(); } catch (err) { console.error(err); } }
+    if (!settings.contextCorrect) return;
     if (pages.every((p) => !p.ocr || p.lines.every((l) => l.lmText !== undefined || !l.walts))) return; // done already
     try {
       contextInfo = await ContextCorrect.correctPages(pages, (f, msg) => {
@@ -533,7 +536,7 @@
         ? { theme: settings.theme, fg: settings.fg, bg: settings.bg, invertImages: settings.invertImages, zoom: settings.zoom, font: settings.font, lineHeight: settings.lineHeight, justify: settings.justify }
         : {};
       const blob = source === 'epub'
-        ? (await EpubEnhance.buildEnhanced(epubAn, epubOcrPages, settings, appearance, { title: book.title, author: book.author }, { type: 'blob' })).epub
+        ? (await EpubEnhance.buildEnhanced(epubAn, epubOcrPages, buildOptions(), appearance, { title: book.title, author: book.author }, { type: 'blob' })).epub
         : await EpubBuild.buildEpub(book, appearance, { includeCover: settings.includeCover, type: 'blob' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);

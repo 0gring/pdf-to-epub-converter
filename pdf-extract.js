@@ -254,7 +254,7 @@
       const res = await ocrPage(page, rotation, vp, o);
       if (res && (res.lines.length || ocrMode === 'all')) {
         return {
-          width: vp.width, height: vp.height, rotation, lines: res.lines,
+          width: res.width, height: vp.height, rotation, lines: res.lines,
           images: o.keepImages ? res.images : [], scanned: false, ocr: true, ocrConfidence: res.confidence,
         };
       }
@@ -290,6 +290,29 @@
     });
   }
 
+  // Languages read with this project's own model instead of the standard one. The code is part of the cache key: a
+  // new model needs a new one.
+  const OWN_MODELS = { heb: { code: 'hebbook1', url: `${BASE}models/tesseract-heb/hebbook1.traineddata.gz` } };
+
+  // What to give Tesseract for a language: its code, or the code and the data of our own model.
+  async function languageModel(lang, o) {
+    const own = OWN_MODELS[lang];
+    if (!own || o.ocr.ownModels === false) return lang;
+    try {
+      let cache = null;
+      try { cache = await caches.open('p2e-models-v1'); } catch (_) { /* no Cache Storage (private mode, file://) */ }
+      let res = cache && await cache.match(own.url);
+      if (!res) {
+        res = await fetch(own.url);
+        if (!res.ok) return lang;
+        if (cache) { try { await cache.put(own.url, res.clone()); } catch (_) { /* quota */ } }
+      }
+      return { code: own.code, data: new Uint8Array(await res.arrayBuffer()) };
+    } catch (_) {
+      return lang; // the standard model reads Hebrew too
+    }
+  }
+
   async function getOcrWorker(o) {
     if (!o.ocrWorker) {
       o.ocrWorker = (async () => {
@@ -305,7 +328,8 @@
             ? `Could not download the text recognition model for ${langs.join(' + ')}. Check the internet connection (it is needed once per language).`
             : `Text recognition failed: ${msg}`;
         };
-        return Promise.race([failure, global.Tesseract.createWorker(langs, 1 /* LSTM */, {
+        const models = await Promise.all(langs.map((l) => languageModel(l, o)));
+        return Promise.race([failure, global.Tesseract.createWorker(models, 1 /* LSTM */, {
           errorHandler: (e) => failed(new Error(describe(e))),
           workerPath: `${BASE}vendor/tesseract/worker.min.js`,
           corePath: `${BASE}vendor/tesseract/`,
@@ -332,6 +356,54 @@
       });
     }
     return o.ocrWorker;
+  }
+
+  // A second opinion on doubtful words. Within a page Tesseract fits each line's height and baseline to what it finds
+  // there; read alone, as one raw line, the same line comes out with different mistakes. Lines with a word it was
+  // not sure of are read again that way, and each such word keeps the other reading (`other`) to choose from later.
+  const DOUBT = 80;
+  async function rereadDoubtful(canvas, raw, worker, o) {
+    const heb = (t) => t.replace(/[^\u05D0-\u05EA]/g, '');
+    const doubtful = (w) => w.conf < DOUBT && (heb(w.text).length > 0 || /^\d{1,2}$/.test(w.text));
+    const lines = raw.filter((l) => l.words.some(doubtful)).slice(0, 60);
+    if (!lines.length) return;
+    const crop = document.createElement('canvas');
+    try {
+      await worker.setParameters({ tessedit_pageseg_mode: '13' });
+      for (const l of lines) {
+        const x0 = Math.max(0, Math.min(...l.words.map((w) => w.x0)) - 14);
+        const x1 = Math.min(canvas.width, Math.max(...l.words.map((w) => w.x1)) + 18);
+        const y0 = Math.max(0, Math.min(...l.words.map((w) => w.y0)) - 6);
+        const y1 = Math.min(canvas.height, Math.max(...l.words.map((w) => w.y1)) + 6);
+        if (x1 - x0 < 20 || y1 - y0 < 12) continue;
+        crop.width = x1 - x0;
+        crop.height = y1 - y0;
+        crop.getContext('2d').drawImage(canvas, x0, y0, x1 - x0, y1 - y0, 0, 0, x1 - x0, y1 - y0);
+        const { data } = await worker.recognize(crop, {}, { blocks: true, text: false });
+        const again = (data.blocks || []).flatMap((b) => (b.paragraphs || []).flatMap((p) => (p.lines || []).flatMap((q) => q.words || [])))
+          .map((w) => ({ text: (w.text || '').replace(/[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '').trim(), x0: w.bbox.x0 + x0, x1: w.bbox.x1 + x0, conf: w.confidence }))
+          .filter((w) => w.text);
+        const lap = (a, w) => Math.min(a.x1, w.x1) - Math.max(a.x0, w.x0);
+        const sure = (ws) => ws.reduce((n, w) => n + w.conf, 0) / ws.length;
+        const size = (ws) => ws.reduce((n, w) => n + heb(w.text).length, 0);
+        for (const w of [...l.words]) {
+          if (!doubtful(w) || !l.words.includes(w)) continue;
+          const v = again.find((a) => lap(a, w) > 0.6 * Math.max(a.x1 - a.x0, w.x1 - w.x0));
+          if (v) { w.other = { text: v.text, conf: v.conf }; continue; }
+          // the words are divided differently there ("מאמיני 2" and "מאמינים שהוא"): that reading is taken when it
+          // has more letters and is surer of them
+          let fresh = again.filter((a) => lap(a, w) > 0.3 * Math.min(a.x1 - a.x0, w.x1 - w.x0));
+          const over = l.words.filter((q) => fresh.some((a) => lap(a, q) > 0.3 * Math.min(a.x1 - a.x0, q.x1 - q.x0)));
+          fresh = again.filter((a) => over.some((q) => lap(a, q) > 0.3 * Math.min(a.x1 - a.x0, q.x1 - q.x0)));
+          if (!fresh.length || size(fresh) <= size(over) || sure(fresh) < Math.max(60, sure(over) + 8) || !fresh.every((a) => heb(a.text))) continue;
+          l.words.splice(l.words.indexOf(over[0]), 0, ...fresh.map((a) => ({ ...a, y0: over[0].y0, y1: over[0].y1 })));
+          l.words = l.words.filter((q) => !over.includes(q));
+        }
+      }
+    } finally {
+      await worker.setParameters({ tessedit_pageseg_mode: String(o.ocr.psm || 3) });
+      crop.width = crop.height = 0;
+    }
   }
 
   // Tesseract sometimes drops a line, or the start of one, on curved or tilted book pages (which lines it drops
@@ -420,6 +492,7 @@
     }
     let redone = 0;
     let reread = 0;
+    let holes = 0;
     for (const b of bands) {
       const y0 = b.y0 * f;
       const y1 = (b.y1 + 1) * f;
@@ -450,15 +523,34 @@
         const X = x * f + f / 2;
         if (spans.some(([a, c]) => X >= a - lineH * 0.5 && X <= c + lineH * 0.5)) covered++;
       }
+      // a hole: ink a letter wide or more that no word covers, inside a line or at its end (its last letters or
+      // word were lost: "פתח את הו" for "פתח את הדלת.")
+      let hole = null;
+      if (kept.length) {
+        const inkAt = (x) => { for (let y = b.y0; y <= b.y1; y++) if (lum(x, y) < inkBelow) return true; return false; };
+        const m = lineH * 0.12;
+        let run = null;
+        const close = () => { if (run && run.n * f >= lineH * 0.4 && run.x1 - run.x0 >= lineH * 0.45 && (!hole || run.n > hole.n)) hole = run; run = null; };
+        for (const x of useCol) {
+          const X = x * f + f / 2;
+          if (spans.some(([a, c]) => X >= a - m && X <= c + m)) { close(); continue; }
+          if (!inkAt(x)) { if (run && X - run.x1 > lineH * 0.9) close(); continue; }
+          if (!run) run = { x0: X, x1: X, n: 0 };
+          run.x1 = X;
+          run.n++;
+        }
+        close();
+      }
       // a line read as junk (a bent or blurred line that Tesseract cut wrongly) is read again on its own too
       const wordConf = (ws) => (ws.length ? ws.reduce((n, w) => n + w.conf, 0) / ws.length : 0);
       // (unsure, mostly scraps that are not words, or as tall as two lines: two lines read as one)
       const weakLine = (l) => wordConf(l.words) < 50 || l.y1 - l.y0 > lineH * 1.6 ||
         l.words.filter((w) => !/\p{L}{2}/u.test(w.text)).length >= Math.max(2, l.words.length * 0.3);
       const weak = kept.some((l) => l.words.length >= 2 && weakLine(l));
-      if (inked < (cx1 - cx0) * 0.025 || inCol < inked * 0.5 || (covered >= inked * 0.8 && !weak)) continue;
+      if (inked < (cx1 - cx0) * 0.025 || inCol < inked * 0.5 || (covered >= inked * 0.8 && !weak && !hole)) continue;
       // (each kind has its own budget: re-reading weak lines must not use up the turns of lines not read at all)
-      if (covered >= inked * 0.8 ? reread++ >= 12 : redone++ >= 12) continue;
+      const onlyHole = hole && covered >= inked * 0.8 && !weak;
+      if (onlyHole ? holes++ >= 16 : covered >= inked * 0.8 ? reread++ >= 12 : redone++ >= 12) continue;
       // the crop is at least a line high (a word without tall letters makes a thin band) and, around a short
       // line, only as wide as its ink: Tesseract reads one word better without a page width of blank paper
       const pad = Math.round(lineH * 0.3);
@@ -471,7 +563,8 @@
       const rh = Math.min(canvas.height, Math.round(midY + half)) - ry;
       // read the crop as one line; `zoom` > 1 enlarges it on a wide white margin (a lone short word is read far
       // better that way than in a tight crop)
-      const readBand = async (zoom, keepSpecks = false) => {
+      const band = { rx, rw, psm: '7' };
+      const readBand = async (zoom, keepSpecks = false, { rx, rw, psm } = band) => {
         const m = zoom > 1 ? Math.round(lineH * zoom) : 0;
         const crop = document.createElement('canvas');
         crop.width = rw * zoom + 2 * m;
@@ -483,7 +576,7 @@
         cctx.drawImage(canvas, rx, ry, rw, rh, m, m, rw * zoom, rh * zoom);
         let data;
         try {
-          await worker.setParameters({ tessedit_pageseg_mode: '7', textord_noise_rejwords: keepSpecks ? '0' : '1', textord_noise_rejrows: keepSpecks ? '0' : '1' }); // a single text line
+          await worker.setParameters({ tessedit_pageseg_mode: psm, textord_noise_rejwords: keepSpecks ? '0' : '1', textord_noise_rejrows: keepSpecks ? '0' : '1' }); // a single text line
           ({ data } = await worker.recognize(crop, {}, { blocks: true, text: false, hocr: true }));
         } finally {
           await worker.setParameters({ tessedit_pageseg_mode: String(o.ocr.psm || 3), textord_noise_rejwords: '1', textord_noise_rejrows: '1' });
@@ -513,13 +606,35 @@
       const core = (t) => t.replace(/\p{M}/gu, '').replace(/^[^\p{L}\d]+|[^\p{L}\d]+$/gu, '');
       // (a lone digit next to a word is usually a misread "!"; "לא?" or "כן." end paragraphs with two letters)
       const isTextLike = (g) => g.length > 0 && g.length <= 4 && g.every((w) => /^[\p{L}\p{M}"'״׳”.,!?:;()\-–־]+$/u.test(w.text) ||
-        (g.length > 1 && /^\d$/.test(w.text))) && g.some((w) => letters([w]) >= 2) &&
+        (g.length > 1 && /^\d{1,2}$/.test(w.text))) && g.some((w) => letters([w]) >= 2) &&
         letters(g) >= g.reduce((n, w) => n + core(w.text).length, 0) * 0.55;
       // speech cut off after one letter ("מה בדיוק אתה מתכוון ל –?"): a sure letter and a dash
       const cutOff = (g) => g.length >= 2 && g.length <= 3 && /^[\p{L}]$/u.test(g[0].text) && g[0].conf >= 85 &&
         g.slice(1).every((w) => /^[-–־"'״”?!.]+$/.test(w.text)) && g.slice(1).some((w) => /[-–־]/.test(w.text));
       const isLineEnd = (g) => isTextLike(g) || cutOff(g);
       const old = kept.flatMap((l) => l.words);
+      if (onlyHole) {
+        // read the line again, then as one raw line, then only the hole and the word beside it; the words that
+        // cover the hole join the line, in place of what was read of them
+        const at = (w) => Math.min(w.x1, hole.x1) - Math.max(w.x0, hole.x0);
+        const near = old.filter((w) => at(w) > -lineH * 0.7);
+        const nx0 = Math.max(0, Math.round(Math.min(hole.x0, ...near.map((w) => w.x0)) - lineH * 0.5));
+        const nx1 = Math.min(canvas.width, Math.round(Math.max(hole.x1, ...near.map((w) => w.x1)) + lineH * 0.5));
+        for (const how of [band, { rx, rw, psm: '13' }, { rx: nx0, rw: nx1 - nx0, psm: '7' }, { rx: nx0, rw: nx1 - nx0, psm: '13' }]) {
+          const fresh = (await readBand(1, false, how)).filter((w) => at(w) > Math.min(w.x1 - w.x0, hole.x1 - hole.x0) * 0.3);
+          const filled = fresh.reduce((n, w) => n + Math.max(0, at(w)), 0);
+          const sure = fresh.length ? fresh.reduce((n, w) => n + w.conf, 0) / fresh.length : 0;
+          const over = old.filter((w) => fresh.some((v) => Math.min(v.x1, w.x1) - Math.max(v.x0, w.x0) > Math.min(v.x1 - v.x0, w.x1 - w.x0) * 0.4));
+          if (sure < 55 || filled < (hole.x1 - hole.x0) * 0.6 || letters(fresh) <= letters(over) || !fresh.every((w) => letters([w]) || /^["'.,!?:;()\-–־״”]+$/.test(w.text))) continue;
+          const host = kept.slice().sort((a, c) => Math.max(...c.words.map(at)) - Math.max(...a.words.map(at)))[0];
+          for (const l of kept) l.words = l.words.filter((w) => !over.includes(w));
+          const down = old.length > 1 ? old[0].x0 > old[old.length - 1].x0 : /[\u0590-\u08FF]/.test(old[0].text);
+          host.words = host.words.concat(fresh).sort((a, c) => (down ? c.x0 - a.x0 : a.x0 - c.x0));
+          for (const l of kept) if (!l.words.length) raw.splice(raw.indexOf(l), 1);
+          break;
+        }
+        continue;
+      }
       let got = await readBand(1);
       // a short line of ink nothing was read from: try once more, enlarged, and once more without Tesseract's
       // noise filter (it can throw away a lone short word, "פְּרֶד.", as specks)
@@ -551,7 +666,7 @@
       // reading order, which follows columns), or goes before the first line below it
       const gy0 = Math.min(...got.map((w) => w.y0));
       const gy1 = Math.max(...got.map((w) => w.y1));
-      if (inRhythm && (meanConf < 50 || cutOff(got))) for (const w of got) w.inRhythm = true; // (kept below despite the low confidence)
+      if (inRhythm) for (const w of got) w.inRhythm = true; // (kept below despite the low confidence)
       const line = { words: got, rowH: lineH, base: gy1 - (gy1 - gy0) * 0.2, y0: gy0, y1: gy1, refilled: true };
       // it replaces the lines centred in this band (and a weak line two lines tall: two lines read as one); a line
       // of its own above or below that only reaches into the band (low letters) stays
@@ -607,6 +722,403 @@
     if (slopes.length < 5) return 0;
     slopes.sort((a, b) => a - b);
     return slopes[Math.floor(slopes.length / 2)];
+  }
+
+  // Straightening by the letters themselves: the finer way to flatten a bent page, tried first.
+  //  - the page's ink is cut into connected shapes, and those the size of a plain letter are kept;
+  //  - letters are chained into lines, each to its neighbour, following the slope of the line so far;
+  //  - one smooth surface is fitted to all lines together (how far the page is bent at each point; each line only
+  //    adds its own height), leaving out letters that do not fit;
+  //  - the page is redrawn with that bend taken out. A curl at the edge of the page, which moves the last words of a
+  //    line by a whole line's height, comes out straight.
+  // Returns null when there is too little text or the lines do not fit one surface.
+  function straightenByLetters(src) {
+    // (on a blurred page only the darkest strokes are clearly darker than the paper, and letters fall apart: count
+    // the grey around them as ink too)
+    return straightenAt(src, 0.55) || straightenAt(src, 0.8);
+  }
+
+  function straightenAt(src, darkness) {
+    const f = Math.max(1, Math.round(src.height / 1754));
+    const W = Math.ceil(src.width / f);
+    const H = Math.ceil(src.height / f);
+    const small = document.createElement('canvas');
+    small.width = W;
+    small.height = H;
+    const sctx = small.getContext('2d', { willReadFrequently: true });
+    sctx.fillStyle = '#fff';
+    sctx.fillRect(0, 0, W, H);
+    sctx.drawImage(src, 0, 0, W, H);
+    const px = sctx.getImageData(0, 0, W, H).data;
+    small.width = small.height = 0;
+    const lum = new Uint8Array(W * H);
+    for (let i = 0; i < W * H; i++) lum[i] = (px[i * 4] * 299 + px[i * 4 + 1] * 587 + px[i * 4 + 2] * 114) / 1000;
+    // ink: clearly darker than the paper around it
+    const B = 32;
+    const bw = Math.ceil(W / B);
+    const bh = Math.ceil(H / B);
+    const paper = new Uint8Array(bw * bh);
+    for (let by = 0; by < bh; by++) {
+      for (let bx = 0; bx < bw; bx++) {
+        const v = [];
+        for (let y = by * B; y < Math.min(H, by * B + B); y += 2) for (let x = bx * B; x < Math.min(W, bx * B + B); x += 2) v.push(lum[y * W + x]);
+        v.sort((a, b) => a - b);
+        paper[by * bw + bx] = v[Math.floor(v.length * 0.8)];
+      }
+    }
+    const ink = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) ink[y * W + x] = lum[y * W + x] < paper[((y / B) | 0) * bw + ((x / B) | 0)] * darkness ? 1 : 0;
+    // connected shapes
+    const seen = new Uint8Array(W * H);
+    const stack = new Int32Array(W * H);
+    const shapes = [];
+    for (let i = 0; i < W * H; i++) {
+      if (!ink[i] || seen[i]) continue;
+      let sp = 0;
+      stack[sp++] = i;
+      seen[i] = 1;
+      let x0 = W; let x1 = 0; let y0 = H; let y1 = 0; let n = 0;
+      while (sp) {
+        const p = stack[--sp];
+        const x = p % W;
+        const y = (p - x) / W;
+        n++;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const xx = x + dx;
+            const yy = y + dy;
+            if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+            const q = yy * W + xx;
+            if (ink[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; }
+          }
+        }
+      }
+      const w = x1 - x0 + 1;
+      const h = y1 - y0 + 1;
+      if (n >= 12 && h >= 8 && h <= 90 && w <= 120) shapes.push({ x: (x0 + x1) / 2, y: (y0 + y1) / 2, w, h, n });
+    }
+    if (shapes.length < 80) return null;
+    // the height of a plain letter: the height most shapes share
+    const hist = new Float32Array(100);
+    for (const s of shapes) if (s.w >= s.h * 0.4) for (let d = -1; d <= 1; d++) hist[s.h + d] += d ? 0.5 : 1;
+    let xh = 0;
+    for (let h = 8; h < 95; h++) if (hist[h] > hist[xh]) xh = h;
+    const letters = shapes.filter((s) => s.h >= xh * 0.82 && s.h <= xh * 1.2 && s.w >= xh * 0.15 && s.w <= xh * 1.6).sort((a, b) => a.x - b.x);
+    if (letters.length < 80) return null;
+
+    // the surface: cubic splines across the page, a cubic polynomial down it
+    const KX = 9;
+    const KY = 4;
+    const K = KX * KY;
+    const xa = letters[Math.floor(letters.length * 0.002)].x;
+    const xb = letters[Math.floor(letters.length * 0.998)].x;
+    const ys = letters.map((l) => l.y).sort((a, b) => a - b);
+    const ya = ys[0];
+    const yb = ys[ys.length - 1];
+    if (xb - xa < W * 0.3 || yb - ya < xh * 4) return null;
+    const basis = (x, y, out) => {
+      const u = Math.min(KX - 3 - 1e-6, Math.max(0, ((x - xa) / (xb - xa)) * (KX - 3)));
+      const k = Math.floor(u);
+      const t = u - k;
+      const b = [(1 - t) ** 3 / 6, (3 * t ** 3 - 6 * t * t + 4) / 6, (-3 * t ** 3 + 3 * t * t + 3 * t + 1) / 6, t ** 3 / 6];
+      const v = Math.min(1, Math.max(-1, (2 * (y - ya)) / (yb - ya) - 1));
+      const p = [1, v, (3 * v * v - 1) / 2, (5 * v ** 3 - 3 * v) / 2];
+      out.fill(0);
+      for (let i = 0; i < 4; i++) for (let j = 0; j < KY; j++) out[(k + i) * KY + j] = b[i] * p[j];
+    };
+    let coef = null;
+    const tmp = new Float64Array(K);
+    const bend = (x, y) => { if (!coef) return 0; basis(x, y, tmp); let s = 0; for (let i = 0; i < K; i++) s += coef[i] * tmp[i]; return s; };
+
+    // chains of letters: to each letter, the nearest one further along at the height the line should have there
+    const chain = (reach, tol) => {
+      const N = letters.length;
+      const yy = letters.map((l) => l.y - bend(l.x, l.y));
+      const next = new Int32Array(N).fill(-1);
+      const prev = new Int32Array(N).fill(-1);
+      const slope = new Float32Array(N);
+      for (let i = 0; i < N; i++) {
+        const a = letters[i];
+        // slope so far, from up to 6 letters back
+        let j = i;
+        let c = 0;
+        while (prev[j] >= 0 && c < 6) { j = prev[j]; c++; }
+        slope[i] = c >= 3 ? (yy[i] - yy[j]) / Math.max(1, a.x - letters[j].x) : (prev[i] >= 0 ? slope[prev[i]] : 0);
+        let best = -1;
+        let bs = Infinity;
+        for (let k = i + 1; k < N && letters[k].x - a.x < reach * xh; k++) {
+          const dx = letters[k].x - a.x;
+          if (dx < xh * 0.2) continue;
+          const dy = Math.abs(yy[k] - yy[i] - slope[i] * dx);
+          if (dy > tol * xh + dx * 0.06) continue;
+          const sc = dx + dy * 3;
+          if (sc < bs) { bs = sc; best = k; }
+        }
+        if (best >= 0 && prev[best] < 0) { next[i] = best; prev[best] = i; }
+      }
+      const out = [];
+      for (let i = 0; i < N; i++) {
+        if (prev[i] >= 0) continue;
+        const c = [];
+        for (let j = i; j >= 0; j = next[j]) c.push(j);
+        if (c.length >= 5) out.push(c);
+      }
+      return out;
+    };
+
+    const fit = (chains) => {
+      const rows = chains.map((c) => c.map((i) => { const b = new Float64Array(K); basis(letters[i].x, letters[i].y, b); return b; }));
+      let w = chains.map((c) => new Float64Array(c.length).fill(1));
+      let sol = null;
+      for (let it = 0; it < 8; it++) {
+        const A = Array.from({ length: K }, () => new Float64Array(K + 1));
+        chains.forEach((c, ci) => {
+          let sw = 0;
+          let my = 0;
+          const mb = new Float64Array(K);
+          c.forEach((i, k) => { const q = w[ci][k]; sw += q; my += q * letters[i].y; for (let a = 0; a < K; a++) mb[a] += q * rows[ci][k][a]; });
+          if (sw < 3) return;
+          my /= sw;
+          for (let a = 0; a < K; a++) mb[a] /= sw;
+          c.forEach((i, k) => {
+            const q = w[ci][k];
+            if (!q) return;
+            const r = rows[ci][k];
+            for (let a = 0; a < K; a++) {
+              const ra = q * (r[a] - mb[a]);
+              if (!ra) continue;
+              for (let b = a; b < K; b++) A[a][b] += ra * (r[b] - mb[b]);
+              A[a][K] += ra * (letters[i].y - my);
+            }
+          });
+        });
+        for (let a = 0; a < K; a++) for (let b = 0; b < a; b++) A[a][b] = A[b][a];
+        // smoothness across the page (second differences), and a little pull to flat where there is no text
+        for (let j = 0; j < KY; j++) {
+          for (let i = 0; i + 2 < KX; i++) {
+            const id = [i * KY + j, (i + 1) * KY + j, (i + 2) * KY + j];
+            const d = [1, -2, 1];
+            for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) A[id[a]][id[b]] += 0.15 * d[a] * d[b];
+          }
+        }
+        for (let a = 0; a < K; a++) A[a][a] += 0.01;
+        for (let a = 0; a < K; a++) {
+          let p = a;
+          for (let r = a + 1; r < K; r++) if (Math.abs(A[r][a]) > Math.abs(A[p][a])) p = r;
+          [A[a], A[p]] = [A[p], A[a]];
+          for (let r = 0; r < K; r++) {
+            if (r === a) continue;
+            const m = A[r][a] / A[a][a];
+            if (m) for (let c = a; c <= K; c++) A[r][c] -= m * A[a][c];
+          }
+        }
+        sol = A.map((r, a) => r[K] / r[a]);
+        // letters off their line count less, and not at all when far off
+        w = chains.map((c, ci) => {
+          const res = c.map((i, k) => { let s = letters[i].y; for (let a = 0; a < K; a++) s -= sol[a] * rows[ci][k][a]; return s; });
+          const med = [...res].sort((a, b) => a - b)[Math.floor(res.length / 2)];
+          return Float64Array.from(res, (r) => { const t = (r - med) / (xh * 0.35); return Math.abs(t) >= 1 ? 0 : (1 - t * t) ** 2; });
+        });
+      }
+      let used = 0;
+      let all = 0;
+      let sq = 0;
+      chains.forEach((c, ci) => {
+        const res = c.map((i, k) => { let s = letters[i].y; for (let a = 0; a < K; a++) s -= sol[a] * rows[ci][k][a]; return s; });
+        const med = [...res].sort((a, b) => a - b)[Math.floor(res.length / 2)];
+        for (const r of res) { all++; if (Math.abs(r - med) < xh * 0.25) { used++; sq += (r - med) ** 2; } }
+      });
+      return { sol, used, all, rms: Math.sqrt(sq / Math.max(1, used)) };
+    };
+    let last = null;
+    for (const [reach, tol] of [[2.2, 0.3], [3, 0.3], [4, 0.25]]) {
+      const chains = chain(reach, tol);
+      if (chains.length < 4 || chains.reduce((n, c) => n + c.length, 0) < 60) return null;
+      last = fit(chains);
+      last.chains = chains.length;
+      coef = last.sol;
+    }
+    if (last.used < last.all * 0.85) return null;
+
+    // Towards the spine the paper also turns away from the camera, and the letters there are photographed too narrow
+    // (ב then reads as נ, ש as ט). How wide letters are, on average, at each place of the page: a smooth surface over
+    // the logarithm of their widths, across the page and changing evenly down it.
+    const QX = 8;
+    const Q = QX * 2;
+    const wide = letters.filter((l) => l.w >= xh * 0.25 && l.w <= xh * 1.35);
+    const qb = (x, y) => {
+      const u = Math.min(QX - 3 - 1e-6, Math.max(0, ((x - xa) / (xb - xa)) * (QX - 3)));
+      const k = Math.floor(u);
+      const t = u - k;
+      const b = [(1 - t) ** 3 / 6, (3 * t ** 3 - 6 * t * t + 4) / 6, (-3 * t ** 3 + 3 * t * t + 3 * t + 1) / 6, t ** 3 / 6];
+      const v = Math.min(1, Math.max(-1, (2 * (y - ya)) / (yb - ya) - 1));
+      const out = new Float64Array(Q);
+      for (let i = 0; i < 4; i++) { out[(k + i) * 2] = b[i]; out[(k + i) * 2 + 1] = b[i] * v; }
+      return out;
+    };
+    let narrow = null;
+    {
+      const A = Array.from({ length: Q }, () => new Float64Array(Q + 1));
+      for (const l of wide) {
+        const b = qb(l.x, l.y);
+        const lw = Math.log(l.w / xh);
+        for (let a = 0; a < Q; a++) if (b[a]) { for (let c = 0; c < Q; c++) A[a][c] += b[a] * b[c]; A[a][Q] += b[a] * lw; }
+      }
+      const lam = wide.length / 60;
+      for (let j = 0; j < 2; j++) {
+        for (let i = 0; i + 2 < QX; i++) {
+          const id = [i, i + 1, i + 2].map((k) => k * 2 + j);
+          const d = [1, -2, 1];
+          for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) A[id[a]][id[b]] += lam * d[a] * d[b];
+        }
+        if (j) for (let i = 0; i < QX; i++) A[i * 2 + 1][i * 2 + 1] += lam;
+      }
+      for (let a = 0; a < Q; a++) A[a][a] += 1e-6;
+      for (let a = 0; a < Q; a++) {
+        let p = a;
+        for (let r = a + 1; r < Q; r++) if (Math.abs(A[r][a]) > Math.abs(A[p][a])) p = r;
+        [A[a], A[p]] = [A[p], A[a]];
+        for (let r = 0; r < Q; r++) { if (r === a) continue; const m = A[r][a] / A[a][a]; if (m) for (let c = a; c <= Q; c++) A[r][c] -= m * A[a][c]; }
+      }
+      narrow = A.map((r, a) => r[Q] / r[a]);
+    }
+    const widthAt = (x, y) => { const b = qb(x, y); let s = 0; for (let a = 0; a < Q; a++) s += b[a] * narrow[a]; return s; };
+
+    // the bend, on a grid of cells, with the middle of each row left where it is
+    const G = 16;
+    const gw = Math.ceil(W / G) + 1;
+    const gh = Math.ceil(H / G) + 1;
+    const grid = new Float32Array(gw * gh);
+    let range = 0;
+    for (let gy = 0; gy < gh; gy++) {
+      const v = [];
+      for (let gx = 0; gx < gw; gx++) v.push(bend(gx * G, gy * G));
+      const inside = v.filter((_, gx) => gx * G >= xa && gx * G <= xb).sort((a, b) => a - b);
+      const mid = inside[Math.floor(inside.length / 2)] || 0;
+      range = Math.max(range, inside[inside.length - 1] - inside[0]);
+      for (let gx = 0; gx < gw; gx++) grid[gy * gw + gx] = v[gx] - mid;
+    }
+    // the widening: 1 where letters have the page's usual width, up to 1.8 where they are narrower
+    const stretch = new Float32Array(gw * gh).fill(1);
+    let most = 1;
+    for (let gy = 0; gy < gh; gy++) {
+      const v = [];
+      for (let gx = 0; gx < gw; gx++) v.push(widthAt(gx * G, gy * G));
+      const inside = v.filter((_, gx) => gx * G >= xa && gx * G <= xb).sort((a, b) => a - b);
+      const usual = inside[Math.floor(inside.length * 0.6)];
+      for (let gx = 0; gx < gw; gx++) {
+        if (gx * G < xa - 2 * xh || gx * G > xb + 2 * xh) continue; // the margin
+        const k = Math.min(1.8, Math.exp(usual - v[gx]));
+        if (k > 1.06) { stretch[gy * gw + gx] = k; most = Math.max(most, k); }
+      }
+    }
+    if (range < xh * 0.12 && most < 1.12) return { canvas: null, range: range / xh, xh }; // straight already
+    if (range > H * 0.12) return null; // no page bends that much
+    const at = (x, y) => {
+      const u = Math.min(gw - 1.001, Math.max(0, x / G));
+      const v = Math.min(gh - 1.001, Math.max(0, y / G));
+      const i = u | 0;
+      const j = v | 0;
+      const s = u - i;
+      const t = v - j;
+      const p = j * gw + i;
+      return (grid[p] * (1 - s) + grid[p + 1] * s) * (1 - t) + (grid[p + gw] * (1 - s) + grid[p + gw + 1] * s) * t;
+    };
+    // where each point comes from, solved on the same grid (the bend is given at the point's old height)
+    const from = new Float32Array(gw * gh);
+    for (let gy = 0; gy < gh; gy++) {
+      for (let gx = 0; gx < gw; gx++) {
+        let y = gy * G;
+        for (let k = 0; k < 6; k++) y = gy * G + at(gx * G, y);
+        from[gy * gw + gx] = y;
+      }
+    }
+    // columns: how far each source column moves out once everything between it and the middle is widened
+    const mid = Math.round((xa + xb) / 2 / G);
+    const colTo = new Float32Array(gw * gh);
+    let outL = 0;
+    let outR = (gw - 1) * G;
+    for (let gy = 0; gy < gh; gy++) {
+      const o = gy * gw;
+      colTo[o + mid] = mid * G;
+      for (let gx = mid + 1; gx < gw; gx++) colTo[o + gx] = colTo[o + gx - 1] + (G * (stretch[o + gx] + stretch[o + gx - 1])) / 2;
+      for (let gx = mid - 1; gx >= 0; gx--) colTo[o + gx] = colTo[o + gx + 1] - (G * (stretch[o + gx] + stretch[o + gx + 1])) / 2;
+      outL = Math.min(outL, colTo[o]);
+      outR = Math.max(outR, colTo[o + gw - 1]);
+    }
+    outL = -Math.ceil(-outL / G) * G;
+    const WW = src.width;
+    const HH = src.height;
+    const extra = Math.round((outR - (gw - 1) * G - outL) * f);
+    const OW = WW + extra;
+    const ow = Math.ceil(OW / f / G) + 2;
+    const fromX = new Float32Array(ow * gh);
+    for (let gy = 0; gy < gh; gy++) {
+      const o = gy * gw;
+      let k = 0;
+      for (let ox = 0; ox < ow; ox++) {
+        const x = ox * G + outL;
+        while (k < gw - 2 && colTo[o + k + 1] < x) k++;
+        fromX[gy * ow + ox] = (k + (x - colTo[o + k]) / (colTo[o + k + 1] - colTo[o + k])) * G;
+      }
+    }
+    const s32 = src.getContext('2d').getImageData(0, 0, WW, HH).data;
+    const outImg = new ImageData(OW, HH);
+    const d = outImg.data;
+    for (let Y = 0; Y < HH; Y++) {
+      const v = Math.min(gh - 1.001, Y / f / G);
+      const j = v | 0;
+      const t = v - j;
+      for (let X = 0; X < OW; X++) {
+        const di = (Y * OW + X) * 4;
+        d[di + 3] = 255;
+        const ou = X / f / G;
+        const oi = ou | 0;
+        const os = ou - oi;
+        const op = j * ow + oi;
+        const sx = (fromX[op] * (1 - os) + fromX[op + 1] * os) * (1 - t) + (fromX[op + ow] * (1 - os) + fromX[op + ow + 1] * os) * t;
+        if (sx < 0 || sx * f >= WW - 1) { d[di] = d[di + 1] = d[di + 2] = 255; continue; }
+        const u = Math.min(gw - 1.001, sx / G);
+        const i = u | 0;
+        const s = u - i;
+        const p = j * gw + i;
+        const sy = ((from[p] * (1 - s) + from[p + 1] * s) * (1 - t) + (from[p + gw] * (1 - s) + from[p + gw + 1] * s) * t) * f;
+        if (sy < 0 || sy >= HH - 1) { d[di] = d[di + 1] = d[di + 2] = 255; continue; }
+        const x0 = (sx * f) | 0;
+        const y0 = sy | 0;
+        const q = sx * f - x0;
+        const r = sy - y0;
+        const a = (y0 * WW + x0) * 4;
+        const b = a + WW * 4;
+        for (let c = 0; c < 3; c++) d[di + c] = (s32[a + c] * (1 - q) + s32[a + 4 + c] * q) * (1 - r) + (s32[b + c] * (1 - q) + s32[b + 4 + c] * q) * r;
+      }
+    }
+    // a page photographed while the camera moved up or down: the letters' upright strokes are washed out and their
+    // level strokes doubled, and Tesseract takes the halves of a line for two lines. Spreading the ink a little up
+    // and down makes each letter one shape again.
+    if (darkness > 0.7) {
+      const r = Math.max(1, Math.round(xh * f * 0.09));
+      const col = new Float32Array(HH);
+      for (let X = 0; X < OW; X++) {
+        for (let Y = 0; Y < HH; Y++) { const i = (Y * OW + X) * 4; col[Y] = (d[i] + d[i + 1] + d[i + 2]) / 3; }
+        let sum = 0;
+        for (let Y = -r; Y <= r; Y++) sum += col[Math.min(HH - 1, Math.max(0, Y))];
+        for (let Y = 0; Y < HH; Y++) {
+          const i = (Y * OW + X) * 4;
+          d[i] = d[i + 1] = d[i + 2] = sum / (2 * r + 1);
+          sum += col[Math.min(HH - 1, Y + r + 1)] - col[Math.max(0, Y - r)];
+        }
+      }
+    }
+    const c = document.createElement('canvas');
+    c.width = OW;
+    c.height = HH;
+    c.getContext('2d').putImageData(outImg, 0, 0);
+    return { canvas: c, most, range: range / xh, xh, rms: last.rms / xh, used: last.used / last.all, chains: last.chains };
   }
 
   // A photographed page bends towards the spine: its lines curve, so no single angle makes them straight and
@@ -805,6 +1317,15 @@
     return c;
   }
 
+  // In a Hebrew line the picture of an opening bracket is that of an English closing one, and OCR mixes the two up:
+  // before a word a bracket opens, after it (and its punctuation) it closes.
+  function turnBrackets(word) {
+    if (!/[()]/.test(word) || !/[\u05D0-\u05EA]/.test(word)) return word;
+    return word
+      .replace(/^(["']?)[()]{1,2}(?=["']?[\u05D0-\u05EA])/, '$1(')
+      .replace(/(?<=[\u05D0-\u05EA\u0591-\u05C7.,!?"'…-])[()]{1,2}(?=[.,;:!?"'…]*$)/, ')');
+  }
+
   // Only alternatives of some weight are ever used (context-correct.js ignores those under 12): keep just those,
   // and nothing for a word that has none. On a long book this saves hundreds of MB.
   function compactAlts(alts) {
@@ -846,7 +1367,8 @@
   async function ocrCanvas(canvas, scale, o) {
     {
       if (!o._flattened && !(o.ocr && o.ocr.flatten === false)) {
-        const flat = flattenCanvas(canvas);
+        const fine = straightenByLetters(canvas);
+        const flat = fine ? fine.canvas : flattenCanvas(canvas);
         if (flat) {
           try { return await ocrCanvas(flat, scale, Object.assign({}, o, { _flattened: true })); } finally { flat.width = flat.height = 0; }
         }
@@ -923,12 +1445,14 @@
       }
 
       if (!(o.ocr && o.ocr.fillGaps === false)) await fillMissedLines(canvas, raw, worker, o);
+      if (/heb/.test(o.ocr.langs || '') && o.ocr.reread !== false) await rereadDoubtful(canvas, raw, worker, o);
       const ordered = splitColumns(joinFragments(splitRows(raw)));
       const lines = [];
       const wordBoxes = new Map(); // line -> its words in canvas pixels (for the ghost-line check)
       let confSum = 0;
       let confChars = 0;
       for (const seg of ordered) {
+        for (const w of seg.words) w.text = turnBrackets(w.text);
         const text = seg.words.map((w) => w.text).join(' ').replace(/\s+/g, ' ');
         const conf = seg.words.reduce((sum, w) => sum + w.conf * w.text.length, 0) / Math.max(1, text.length);
         // specks and smudges come back as low-confidence lines without real words
@@ -956,6 +1480,7 @@
           ocr: true,
           conf,
           wconf: seg.words.map((w) => w.conf), // per word, in the order of `text` (used by the book dictionary)
+          wother: seg.words.map((w) => w.other || null), // per word: how the line read alone, when in doubt (context correction)
           walts: seg.words.map((w) => compactAlts(w.alts)), // per word: per character [[char, confidence], ...] (context correction)
         });
         wordBoxes.set(lines[lines.length - 1], seg.words);
@@ -976,11 +1501,14 @@
           Math.min(w.x1, o.x1) - Math.max(w.x0, o.x0) > 0.3 * Math.min(w.x1 - w.x0, o.x1 - o.x0))).length;
         return hit(A, B) >= A.length * 0.3 || hit(B, A) >= B.length * 0.3;
       };
+      // (a mark in the margin beside a line of text, read as a digit, is no line either)
+      const speck = (l, m) => /^[\d|!\]\[.,'"]{1,2}$/.test(l.text) && (m.text.match(/\p{L}/gu) || []).length >= 10;
       for (let i = 0; i < lines.length; i++) {
         for (let j = i + 1; j < lines.length; j++) {
           const a = lines[i];
           const b = lines[j];
           const vy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+          if (vy > 0.5 * Math.min(a.bottom - a.top, b.bottom - b.top) && (speck(a, b) || speck(b, a))) { ghost.add(speck(a, b) ? a : b); continue; }
           const vx = Math.min(a.right, b.right) - Math.max(a.left, b.left);
           if (vy > 0.4 * Math.min(a.bottom - a.top, b.bottom - b.top) && vx > 0.3 * Math.min(a.right - a.left, b.right - b.left) && wordsOverlap(i, j)) {
             ghost.add(a.conf * a.text.length >= b.conf * b.text.length ? b : a);
@@ -1027,7 +1555,7 @@
         const cy = (l.top + l.bottom) / 2;
         return cx > b.left && cx < b.right && cy > b.top && cy < b.bottom;
       });
-      return { lines: lines.filter((l) => !inPicture(l)), images, confidence: confChars ? confSum / confChars : 0 };
+      return { width: canvas.width / scale, lines: lines.filter((l) => !inPicture(l)), images, confidence: confChars ? confSum / confChars : 0 };
     }
   }
 
@@ -1268,6 +1796,7 @@
     // connected regions (8-neighbour, bridging 1-cell gaps)
     const seen = new Uint8Array(gw * gh);
     const boxes = [];
+    const pieces = []; // smaller regions
     for (let start = 0; start < ink.length; start++) {
       if (!ink[start] || seen[start]) continue;
       const stack = [start];
@@ -1299,13 +1828,32 @@
       const w = (x1 - x0 + 1) * cell / scale;
       const h = (y1 - y0 + 1) * cell / scale;
       const density = cells / ((x1 - x0 + 1) * (y1 - y0 + 1));
-      if (w >= 40 && h >= 30 && w * h >= 2500 && density >= 0.35) {
+      // a narrow piece at the very edge of the page is the table or the next page showing beside the paper
+      const margin = (x0 === 0 || y0 === 0 || x1 >= gw - 2 || y1 >= gh - 2) && (w * scale < W * 0.12 || h * scale < H * 0.08);
+      if (w >= 40 && h >= 30 && w * h >= 2500 && density >= 0.35 && !margin) {
         boxes.push({
           left: Math.max(0, (x0 * cell) / scale),
           top: Math.max(0, (y0 * cell) / scale),
           right: Math.min(W, (x1 + 1) * cell) / scale,
           bottom: Math.min(H, (y1 + 1) * cell) / scale,
         });
+      } else if (cells >= 6 && !margin) pieces.push({ left: x0 * cell / scale, top: y0 * cell / scale, right: (x1 + 1) * cell / scale, bottom: (y1 + 1) * cell / scale });
+    }
+    // a faint drawing falls apart into pieces: the picture is everything drawn between the text above it and the
+    // text below it, within the width of the text
+    const left = Math.min(...textLines.map((l) => l.left));
+    const right = Math.max(...textLines.map((l) => l.right));
+    for (const b of boxes) {
+      const above = Math.max(0, ...textLines.filter((l) => l.bottom <= b.top + 2).map((l) => l.bottom));
+      const below = Math.min(H / scale, ...textLines.filter((l) => l.top >= b.bottom - 2).map((l) => l.top));
+      const inBand = (q) => q.top >= above && q.bottom <= below;
+      if (!above || below >= H / scale || boxes.some((q) => q !== b && inBand(q))) continue;
+      for (const q of pieces) {
+        if (!inBand(q) || q.left < left || q.right > right) continue;
+        b.left = Math.min(b.left, q.left);
+        b.top = Math.min(b.top, q.top);
+        b.right = Math.max(b.right, q.right);
+        b.bottom = Math.max(b.bottom, q.bottom);
       }
     }
     return boxes;

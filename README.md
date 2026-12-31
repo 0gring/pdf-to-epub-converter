@@ -41,6 +41,20 @@ Scanned pages have no text layer, only a picture of the page. The converter read
   Spanish, Italian, Portuguese, Dutch, Polish, Turkish, Greek, Yiddish, Hindi, Chinese, Japanese and Korean. The
   default follows your browser's language. Each language model (1–15 MB) downloads once from jsDelivr and is then
   cached. The PDF itself never leaves your device.
+- **Hebrew is read with this project's own model** ([`models/tesseract-heb`](models/tesseract-heb/README.md), 0.6 MB):
+  Tesseract's Hebrew model, trained further on printed book pages photographed with a phone, with their pointed
+  names, slanted words and blur. Tick Hebrew alone for a Hebrew book: with English ticked as well, some Hebrew words
+  of a photographed page come out in Latin letters.
+- **Pages of an open book are made flat first.** Near the spine the paper bends: lines curl up or down, and letters
+  are photographed too narrow. The converter finds the letters, chains them into lines, fits one smooth surface to all
+  the lines of the page, and redraws the page with the bend taken out and the narrow letters widened. A page blurred
+  because the camera moved gets its broken letters joined again.
+- **Doubtful Hebrew lines are read twice**, once within the page and once alone, and both readings of a doubtful word
+  are candidates for the context correction below.
+- **How well it reads:** on a 651-page Hebrew novel photographed with a phone, 36 pages were copied out by eye (8,510
+  words, niqqud not counted) and compared with the finished EPUB: 35 words were wrong or missing (99.6% right), against
+  335 (96.1%) with Tesseract's standard model and the earlier pipeline. About half of the 35 are on one badly blurred
+  page. The model was trained on other pages of the same book, so expect a little less on a book it has never seen.
 - Recognised pages go through the same rebuilding as text PDFs: paragraphs, headings, chapters, header and footer
   removal, and re-joined hyphenation. **Columns** are detected even when the gutter is narrow, and Tesseract on its
   own would mix them. **Pictures** on scanned pages are found and cropped, and stray "text" read inside them is
@@ -51,8 +65,8 @@ Scanned pages have no text layer, only a picture of the page. The converter read
   considered (Tesseract's per-letter alternatives) and, for unsure words, look-alike letters. Only real words are
   candidates. A Hebrew language model ([DictaBERT-tiny](https://huggingface.co/dicta-il/dictabert-tiny) by DICTA,
   CC BY 4.0) scores how well each candidate fits the sentence, and a word changes only when a candidate is clearly
-  better on the model and the OCR evidence together.
-  - On five real scanned pages, words right rose from 91.9% to 95.3%, with no correct word damaged.
+  better on the model and the OCR evidence together. The book itself has the last word: a word it uses again and
+  again, or next to the same neighbour elsewhere, is not replaced by one it never uses.
   - It runs locally (ONNX Runtime Web). The model (85 MB) downloads once and is cached by the browser.
   - It adds a few minutes for a 350-page book on a computer. Switch it off with *Fix words from their context*.
 - **Book dictionary:** OCR mixes up look-alike letters at random places (Hebrew ו/נ, ב/כ, ח/ת, ד/ר, נ/ג; Latin
@@ -125,6 +139,7 @@ Run `node cli.mjs --help` for every option.
 | `pdf-extract.js` | reads the PDF with pdf.js (lines with positions, sizes and styles; pictures; bookmarks), and runs OCR on scanned pages |
 | `structure.js` | rebuilds paragraphs, headings and chapters, and removes headers and footers (no DOM, so it re-runs instantly) |
 | `context-correct.js` | Hebrew context correction: WordPiece tokenizer, candidates from OCR alternatives, scoring with the language model |
+| `models/tesseract-heb/` | the Hebrew text recognition model (Apache-2.0, see its README) |
 | `models/dictabert-tiny/` | DictaBERT-tiny converted to ONNX and quantised (CC BY 4.0, see its README) |
 | `vendor/ort/` | [ONNX Runtime Web](https://onnxruntime.ai/) 1.31.1 (MIT) |
 | `epub-enhance.js` | enhances an existing EPUB: OCR of page pictures, appearance stylesheet, title and author |
@@ -132,7 +147,7 @@ Run `node cli.mjs --help` for every option.
 | `reader.js` | the paginated EPUB preview (colour themes, reflowing zoom) |
 | `app.js`, `index.html`, `style.css` | the web app |
 | `cli.mjs`, `engine.html` | the command-line converter |
-| `vendor/tesseract/` | [Tesseract.js](https://tesseract.projectnaptha.com/) 6.0.1 + core 6.0.0 (Apache-2.0) for OCR |
+| `vendor/tesseract/` | [Tesseract.js](https://tesseract.projectnaptha.com/) 6.0.1 + core 6.0.0 (Apache-2.0) for OCR. One fix in `worker.min.js`: languages given as `{ code, data }` are initialised by `code` |
 | `vendor/pdfjs/` | [pdf.js](https://mozilla.github.io/pdf.js/) 4.10.38 (Apache-2.0) |
 | `vendor/jszip.min.js` | [JSZip](https://stuk.github.io/jszip/) 3.10.1 (MIT) |
 | `.github/workflows/pages.yml` | publishes the app to GitHub Pages on every push to `main` |
