@@ -49,6 +49,7 @@ figure.page img { max-height: 98vh; }
 sup, sub { font-size: 0.7em; line-height: 0; }
 code { font-family: monospace; }
 [dir="rtl"] p { text-align: right; }
+[dir="rtl"] { hyphens: none; -webkit-hyphens: none; }
 [dir="rtl"] h2, [dir="rtl"] h3, [dir="rtl"] h4 { text-align: right; }
 `;
 
@@ -71,15 +72,21 @@ code { font-family: monospace; }
     if (a.zoom && Math.abs(a.zoom - 1) > 0.01) css += `body { font-size: ${Math.round(a.zoom * 100)}%${imp}; }\n`;
     if (FONTS[a.font]) css += `body, p, h1, h2, h3, h4, h5, h6, li, div, span { font-family: ${FONTS[a.font]}${imp}; }\n`;
     if (a.lineHeight > 0) css += `body, p, li, div { line-height: ${a.lineHeight}${imp}; }\n`;
-    if (a.justify) css += `p { text-align: justify${imp}; hyphens: auto; -webkit-hyphens: auto; }\n`;
+    if (a.justify) css += `p { text-align: justify${imp}; hyphens: auto; -webkit-hyphens: auto; }\n[dir="rtl"] p { hyphens: none; -webkit-hyphens: none; }\n`;
     return css;
   }
+
+  // Words joined by several maqafs (יש־דברים־שלא־מתבדחים־עליהם) can be wider than a phone's screen. Some reading apps
+  // do not break a line at a maqaf: they cut such a word anywhere, hyphens added, and lose a part of it past the edge.
+  // A zero-width space after each maqaf tells every app where the line may break.
+  const LONG_COMPOUND = /[\u0591-\u05BD\u05BF-\u05F4']+(?:\u05BE[\u0591-\u05BD\u05BF-\u05F4']+){2,}/g;
+  const breakable = (s) => s.replace(LONG_COMPOUND, (w) => w.replace(/\u05BE/g, '\u05BE\u200B'));
 
   function runsToXhtml(runs) {
     let out = '';
     for (const r of runs) {
       if (!r.text) continue;
-      let t = esc(r.text);
+      let t = esc(breakable(r.text));
       if (r.m) t = `<code>${t}</code>`;
       if (r.i) t = `<i>${t}</i>`;
       if (r.b) t = `<b>${t}</b>`;
